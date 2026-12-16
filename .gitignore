@@ -1,0 +1,13 @@
+node_modules/
+dist/
+test-artifacts/
+artifacts/
+.vite/
+*.log
+
+# Local secrets and environment files
+.env
+.env.*
+*.local
+.DS_Store
+Thumbs.db

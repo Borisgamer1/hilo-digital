@@ -1,0 +1,246 @@
+// Visual review helper: captures TV tables with 2, 4 and 6 players, a seat
+// close-up, a phone game view, a pending draw, a HILO resolution and a large
+// card gallery with all 8 colours plus the card back. Screenshots go to
+// artifacts/screenshots/visual-*.png. Not part of the automated test suite.
+// Usage: node scripts/visual.mjs
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright';
+import { createStaticServer, listen } from './serve-lib.mjs';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const dist = path.join(root, 'dist');
+const shotsDir = path.join(root, 'artifacts', 'screenshots');
+fs.mkdirSync(shotsDir, { recursive: true });
+
+const PORT = Number(process.env.VISUAL_PORT || 4322);
+const BASE = 'http://127.0.0.1:' + PORT;
+const NAMES = ['Anna', 'Boris', 'Cem', 'Dora', 'Emil', 'Fynn'];
+
+async function shot(page, name) {
+  await page.screenshot({ path: path.join(shotsDir, name) });
+}
+
+async function joinPhone(browser, code, name) {
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, locale: 'de-DE' });
+  const page = await ctx.newPage();
+  await page.goto(BASE + '/join.html');
+  await page.waitForSelector('#joinForm');
+  await page.fill('#roomInput', code);
+  await page.fill('#nameInput', name);
+  await page.click('#joinBtn');
+  await page.waitForFunction(
+    () => {
+      const h = window.__HILO_PHONE__;
+      return !!(h && h.isJoined() && h.getView() && h.getView().phase === 'lobby');
+    },
+    null,
+    { timeout: 45000 }
+  );
+  return page;
+}
+
+async function revealInitial(phone) {
+  await phone.waitForSelector('.cell.is-selectable[data-cell="0"]', { timeout: 30000 });
+  await phone.click('.cell.is-selectable[data-cell="0"]');
+  await phone.click('.cell.is-selectable[data-cell="1"]');
+  await phone.click('[data-dock="confirm"]');
+}
+
+async function buildRoom(browser, count, label) {
+  const tvCtx = await browser.newContext({ viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 1, locale: 'de-DE' });
+  const tv = await tvCtx.newPage();
+  await tv.goto(BASE + '/');
+  await tv.waitForSelector('#lobbyTicket .ticket-head');
+  await tv.waitForFunction(
+    () => {
+      const h = window.__HILO_TV__;
+      return !!(h && h.getHostStatus() === 'ready' && h.getRoomCode() && h.getRoomCode().length === 5);
+    },
+    null,
+    { timeout: 45000 }
+  );
+  const code = await tv.evaluate(() => window.__HILO_TV__.getRoomCode());
+  const phones = [];
+  for (let i = 0; i < count; i++) phones.push(await joinPhone(browser, code, NAMES[i]));
+  await tv.waitForFunction(
+    (n) => {
+      const v = window.__HILO_TV__.getView();
+      return !!(v && v.players && v.players.length === n);
+    },
+    count,
+    { timeout: 30000 }
+  );
+  await tv.waitForTimeout(350);
+  await shot(tv, 'visual-tv-lobby-' + label + '.png');
+  await tv.click('#startBtn');
+  await tv.waitForFunction(
+    () => {
+      const v = window.__HILO_TV__.getView();
+      return !!(v && v.phase === 'reveal2');
+    },
+    null,
+    { timeout: 20000 }
+  );
+  for (let i = 0; i < phones.length; i++) await revealInitial(phones[i]);
+  await tv.waitForFunction(
+    () => {
+      const v = window.__HILO_TV__.getView();
+      return !!(v && v.phase === 'playing');
+    },
+    null,
+    { timeout: 30000 }
+  );
+  await tv.waitForTimeout(2600);
+  await shot(tv, 'visual-tv-' + label + 'players.png');
+  if (label === '2') {
+    const seat = await tv.$('.seat.is-active');
+    const box = seat ? await seat.boundingBox() : null;
+    if (box) {
+      await tv.screenshot({
+        path: path.join(shotsDir, 'visual-tv-seat-closeup.png'),
+        clip: { x: Math.max(0, box.x - 14), y: Math.max(0, box.y - 14), width: box.width + 28, height: box.height + 28 },
+      });
+    }
+  }
+  return { tv, tvCtx, phones };
+}
+
+async function closeRoom(room) {
+  for (let i = 0; i < room.phones.length; i++) {
+    try { await room.phones[i].context().close(); } catch (e) { /* ignore */ }
+  }
+  try { await room.tvCtx.close(); } catch (e) { /* ignore */ }
+}
+
+async function captureCardGallery(browser) {
+  const ctx = await browser.newContext({ viewport: { width: 1920, height: 966 }, deviceScaleFactor: 1, locale: 'de-DE' });
+  const page = await ctx.newPage();
+  await page.goto(BASE + '/');
+  await page.waitForSelector('#hilo-card-sprite', { state: 'attached', timeout: 30000 });
+  await page.evaluate(() => document.fonts.ready);
+  await page.evaluate(() => {
+    const card = window.__HILO_TV__.cardHtml;
+    const c = (color, value, faceUp) => card(color ? { id: 'gal-' + color + value, color: color, value: value } : null, faceUp !== false);
+    const sprite = document.getElementById('hilo-card-sprite');
+    document.body.innerHTML = '';
+    document.body.appendChild(sprite);
+    document.body.insertAdjacentHTML(
+      'beforeend',
+      '<style>' +
+        '.gal{position:fixed;top:0;right:0;bottom:0;left:0;background:#12271d;display:flex;flex-direction:column;align-items:center;justify-content:center;}' +
+        '.gal-row{display:flex;justify-content:center;align-items:flex-start;}' +
+        '.gal-big{gap:20px;margin-bottom:24px;}' +
+        '.gal-big .card{font-size:35px;}' +
+        '.gal-small{gap:12px;}' +
+        '.gal-small .card{font-size:18px;}' +
+        '</style>' +
+        '<div class="gal"><div class="gal-row gal-big">' +
+        c('pink', 7) + c('yellow', 10) + c('green', -1) + c(null, 0, false) + c('navy', 5) +
+        '</div><div class="gal-row gal-small">' +
+        c('red', -1) + c('orange', 11) + c('yellow', 0) + c('lime', -1) + c('green', 7) + c('blue', 9) + c('navy', 5) + c('pink', 3) +
+        '</div></div>'
+    );
+  });
+  await page.evaluate(() => document.fonts.ready);
+  await page.waitForTimeout(250);
+  await shot(page, 'visual-cards-closeup.png');
+  await ctx.close();
+}
+
+async function main() {
+  const server = createStaticServer(dist);
+  await listen(server, PORT, '127.0.0.1');
+  const browser = await chromium.launch({ headless: true, args: ['--disable-features=WebRtcHideLocalIpsWithMdns'] });
+  try {
+    // 2 players: also capture phone view, HILO effect and a pending draw.
+    const two = await buildRoom(browser, 2, '2');
+    const v2 = await two.tv.evaluate(() => window.__HILO_TV__.getView());
+    const starterId = v2.currentPlayerId;
+    const starterPhone = two.phones[v2.players.findIndex((p) => p.id === starterId)];
+    await shot(starterPhone, 'visual-phone-game.png');
+
+    // Prepare a HILO row for the current player: two open red cards and a blue
+    // card in cell 2; the discard top becomes red. The phone takes the discard
+    // and swaps it into cell 2, which completes the red row.
+    await two.tv.evaluate(() => {
+      const s = window.__HILO_TV__.host.getState();
+      const p = s.players.filter((x) => x.id === s.currentPlayerId)[0];
+      p.grid[0] = { id: 'vis-a', color: 'red', value: 1 };
+      p.revealed[0] = true;
+      p.grid[1] = { id: 'vis-b', color: 'red', value: 2 };
+      p.revealed[1] = true;
+      p.grid[2] = { id: 'vis-c', color: 'blue', value: 3 };
+      p.revealed[2] = true;
+      if (!s.discardPile.length) s.discardPile.push({ id: 'vis-d', color: 'red', value: 4 });
+      else s.discardPile[s.discardPile.length - 1] = { id: 'vis-d', color: 'red', value: 4 };
+    });
+    await starterPhone.click('[data-dock="takeDiscard"]');
+    await starterPhone.waitForFunction(
+      () => {
+        const h = window.__HILO_PHONE__;
+        const pv = h.getView();
+        return !!(pv && pv.pending && pv.pending.playerId === pv.selfId);
+      },
+      null,
+      { timeout: 20000 }
+    );
+    await shot(starterPhone, 'visual-phone-pending.png');
+    await starterPhone.click('.cell[data-cell="2"]');
+    await starterPhone.click('[data-dock="confirm"]');
+    await two.tv.waitForFunction(
+      (id) => {
+        const v = window.__HILO_TV__.getView();
+        if (!v || v.phase !== 'playing') return false;
+        const p = v.players.filter((x) => x.id === id)[0];
+        return !!(p && p.grid[0].state === 'empty' && p.grid[1].state === 'empty' && p.grid[2].state === 'empty');
+      },
+      starterId,
+      { timeout: 20000 }
+    );
+    await two.tv.waitForTimeout(180);
+    await shot(two.tv, 'visual-tv-hilo.png');
+    await two.tv.waitForTimeout(900);
+    await shot(two.tv, 'visual-tv-after-hilo.png');
+    await shot(starterPhone, 'visual-phone-after-hilo.png');
+
+    // Next player draws: phone view with a pending card.
+    const v2b = await two.tv.evaluate(() => window.__HILO_TV__.getView());
+    const nextPhone = two.phones[v2b.players.findIndex((p) => p.id === v2b.currentPlayerId)];
+    await nextPhone.waitForSelector('[data-dock="draw"]', { timeout: 20000 });
+    await nextPhone.click('[data-dock="draw"]');
+    await nextPhone.waitForFunction(
+      () => {
+        const h = window.__HILO_PHONE__;
+        const pv = h.getView();
+        return !!(pv && pv.pending && pv.pending.playerId === pv.selfId);
+      },
+      null,
+      { timeout: 20000 }
+    );
+    await nextPhone.waitForTimeout(300);
+    await shot(nextPhone, 'visual-phone-draw.png');
+    await closeRoom(two);
+
+    // 4 and 6 players: TV table layouts.
+    const four = await buildRoom(browser, 4, '4');
+    await closeRoom(four);
+    const six = await buildRoom(browser, 6, '6');
+    await closeRoom(six);
+
+    // Large card gallery with every colour, wide/negative values and the back.
+    await captureCardGallery(browser);
+
+    console.log('Visuelle Screenshots gespeichert in ' + shotsDir);
+  } finally {
+    await browser.close();
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

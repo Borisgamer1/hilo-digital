@@ -1,0 +1,201 @@
+/* Shared HiLo card design. Sizes are em-based; set font-size on .card (10em x 15.4em).
+   Vector art lives in the shared SVG sprite (see cardMarkup.ts). */
+
+@font-face {
+  font-family: "Montserrat";
+  src: url("./fonts/montserrat-700.woff2") format("woff2");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Montserrat";
+  src: url("./fonts/montserrat-800.woff2") format("woff2");
+  font-weight: 800;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Montserrat";
+  src: url("./fonts/montserrat-900-italic.woff2") format("woff2");
+  font-weight: 900;
+  font-style: italic;
+  font-display: swap;
+}
+
+.brand-logo {
+  display: block;
+  line-height: 0;
+}
+.brand-logo svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.card {
+  position: relative;
+  width: 10em;
+  height: 15.4em;
+  font-size: 8px;
+  perspective: 80em;
+  -webkit-perspective: 80em;
+  flex: none;
+  box-sizing: border-box;
+}
+.card *,
+.card *::before,
+.card *::after {
+  box-sizing: border-box;
+}
+.card-inner {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  transform-style: preserve-3d;
+  -webkit-transform-style: preserve-3d;
+  transition: transform 0.5s cubic-bezier(0.2, 0.8, 0.2, 1);
+  -webkit-transition: -webkit-transform 0.5s cubic-bezier(0.2, 0.8, 0.2, 1);
+  transform: rotateY(0deg);
+  -webkit-transform: rotateY(0deg);
+}
+.card.is-faceup .card-inner {
+  transform: rotateY(180deg);
+  -webkit-transform: rotateY(180deg);
+}
+.card-face {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  border-radius: 0.76em;
+  overflow: hidden;
+  -webkit-backface-visibility: hidden;
+  backface-visibility: hidden;
+  background-color: #fbf9f4;
+  box-shadow:
+    0 0.04em 0 #ffffff,
+    0 0.09em 0 #ddd7ca,
+    0 0.14em 0 #b9b1a1,
+    0 0.34em 0.62em rgba(0, 0, 0, 0.44),
+    0 0.1em 0.18em rgba(0, 0, 0, 0.3);
+}
+
+/* Front: white paper border, patterned panel with bright centre, cut-outs. */
+.card-front {
+  transform: rotateY(180deg);
+  -webkit-transform: rotateY(180deg);
+  color: #fbf9f4;
+}
+.cf-art,
+.cb-art {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.cf-big {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  margin-top: -0.505em;
+  height: 1em;
+  text-align: center;
+  font-family: "Montserrat", "Arial Black", Arial, sans-serif;
+  font-weight: 800;
+  font-size: 7.2em;
+  line-height: 1;
+  letter-spacing: -0.02em;
+  color: #fbf9f4;
+  text-shadow:
+    0.022em 0.032em 0.018em rgba(0, 0, 0, 0.5),
+    0.042em 0.06em 0.06em rgba(0, 0, 0, 0.32);
+  white-space: nowrap;
+  pointer-events: none;
+}
+.cf-big.is-wide {
+  font-size: 6.8em;
+  letter-spacing: -0.045em;
+  margin-top: -0.505em;
+}
+.cf-corner {
+  position: absolute;
+  left: 0;
+  width: 36.8%;
+  text-align: center;
+  font-family: "Montserrat", "Arial Black", Arial, sans-serif;
+  font-weight: 800;
+  font-size: 2.2em;
+  line-height: 1;
+  letter-spacing: -0.015em;
+  color: var(--card-ink, #222222);
+  pointer-events: none;
+}
+.cf-tl {
+  top: 0.5em;
+}
+.cf-br {
+  left: auto;
+  right: 0;
+  bottom: 0.5em;
+  -webkit-transform: rotate(180deg);
+  transform: rotate(180deg);
+}
+.cf-corner.is-wide {
+  font-size: 1.95em;
+  letter-spacing: -0.02em;
+}
+.cf-tl.is-wide {
+  top: 0.6em;
+}
+.cf-br.is-wide {
+  bottom: 0.6em;
+}
+
+.color-red { --card-ink: #c2141a; }
+.color-orange { --card-ink: #cf5a08; }
+.color-yellow { --card-ink: #cf9400; }
+.color-lime { --card-ink: #6f8c0d; }
+.color-green { --card-ink: #056b2a; }
+.color-blue { --card-ink: #0767ad; }
+.color-navy { --card-ink: #143083; }
+.color-pink { --card-ink: #b00d4f; }
+
+/* Back: dark panel with rainbow labyrinth and the HiLo sticker logo. */
+.card-back {
+  transform: rotateY(0deg);
+  -webkit-transform: rotateY(0deg);
+}
+
+/* Shared one-shot card motions (transform and opacity only). */
+.card.is-swapping {
+  animation: cardPop 0.36s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.card.is-revealed {
+  animation: cardRevealLift 0.58s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+@keyframes cardPop {
+  0% { transform: scale(0.9); -webkit-transform: scale(0.9); }
+  60% { transform: scale(1.025); -webkit-transform: scale(1.025); }
+  100% { transform: scale(1); -webkit-transform: scale(1); }
+}
+@keyframes cardRevealLift {
+  0% { transform: translateY(0) scale(1); -webkit-transform: translateY(0) scale(1); }
+  38% { transform: translateY(-0.38em) scale(1.035); -webkit-transform: translateY(-0.38em) scale(1.035); }
+  100% { transform: translateY(0) scale(1); -webkit-transform: translateY(0) scale(1); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .card-inner {
+    transition: none;
+  }
+  .card.is-swapping,
+  .card.is-revealed {
+    animation: none;
+  }
+}

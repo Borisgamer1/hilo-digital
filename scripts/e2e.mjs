@@ -1,0 +1,602 @@
+// End-to-end test: one TV (host) and three phones over the real PeerJS cloud.
+// Usage: node scripts/e2e.mjs [--headed]
+// Screenshots land in artifacts/screenshots/ for visual review.
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright';
+import { createStaticServer, listen } from './serve-lib.mjs';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const dist = path.join(root, 'dist');
+const shotsDir = path.join(root, 'artifacts', 'screenshots');
+fs.mkdirSync(shotsDir, { recursive: true });
+
+const PORT = Number(process.env.E2E_PORT || 4317);
+const BASE = 'http://127.0.0.1:' + PORT;
+const HEADED = process.argv.includes('--headed');
+
+function step(name) {
+  console.log('\n▶ ' + name);
+}
+function ok(name) {
+  console.log('  ✓ ' + name);
+}
+function assert(cond, message) {
+  if (!cond) throw new Error('Assertion fehlgeschlagen: ' + message);
+}
+
+async function shot(page, name) {
+  await page.screenshot({ path: path.join(shotsDir, name), animations: 'disabled' });
+}
+
+async function tvView(tv) {
+  return tv.evaluate(() => window.__HILO_TV__.getView());
+}
+async function phoneView(phone) {
+  return phone.evaluate(() => window.__HILO_PHONE__.getView());
+}
+async function waitTvPhase(tv, phase, extra) {
+  await tv.waitForFunction(
+    (arg) => {
+      const h = window.__HILO_TV__;
+      if (!h) return false;
+      const v = h.getView();
+      if (!v || v.phase !== arg.phase) return false;
+      if (arg.roundNumber !== undefined && v.roundNumber !== arg.roundNumber) return false;
+      return true;
+    },
+    { phase, roundNumber: extra && extra.roundNumber },
+    { timeout: 45000 }
+  );
+}
+async function waitPhonePhase(phone, phase, timeout) {
+  await phone.waitForFunction(
+    (p) => {
+      const h = window.__HILO_PHONE__;
+      if (!h || !h.isJoined()) return false;
+      const v = h.getView();
+      return !!v && v.phase === p;
+    },
+    phase,
+    { timeout: timeout || 45000 }
+  );
+}
+
+async function joinByForm(phone, code, name) {
+  await phone.goto(BASE + '/join.html');
+  await phone.waitForSelector('#joinForm');
+  await phone.fill('#roomInput', code);
+  await phone.fill('#nameInput', name);
+  await phone.click('#joinBtn');
+  await phone.waitForFunction(
+    () => {
+      const h = window.__HILO_PHONE__;
+      return !!(h && h.isJoined() && h.getView() && h.getView().phase === 'lobby');
+    },
+    null,
+    { timeout: 45000 }
+  );
+}
+
+async function joinByLink(phone, code, name) {
+  await phone.goto(BASE + '/join.html?room=' + code);
+  await phone.waitForSelector('#joinForm');
+  const prefilled = await phone.inputValue('#roomInput');
+  assert(prefilled === code, 'Raumcode aus dem Link ist vorausgefüllt (' + prefilled + ')');
+  await phone.fill('#nameInput', name);
+  await phone.click('#joinBtn');
+  await phone.waitForFunction(
+    () => {
+      const h = window.__HILO_PHONE__;
+      return !!(h && h.isJoined() && h.getView() && h.getView().phase === 'lobby');
+    },
+    null,
+    { timeout: 45000 }
+  );
+}
+
+async function revealInitial(phone) {
+  await phone.waitForSelector('.cell.is-selectable[data-cell="0"]', { timeout: 30000 });
+  await phone.click('.cell.is-selectable[data-cell="0"]');
+  await phone.click('.cell.is-selectable[data-cell="1"]');
+  await phone.click('[data-dock="confirm"]');
+}
+
+function roundPoints(raw, enderIndex) {
+  const eff = raw.slice();
+  let doubled = false;
+  const v = raw[enderIndex];
+  if (v >= 0) {
+    const min = Math.min.apply(null, raw);
+    let minCount = 0;
+    for (let i = 0; i < raw.length; i++) if (raw[i] === min) minCount++;
+    if (v > min || (v === min && minCount > 1)) {
+      eff[enderIndex] = v * 2;
+      doubled = true;
+    }
+  }
+  return { eff, doubled };
+}
+
+/**
+ * Plays turns until the round ends. Each phone uses the real UI:
+ * draw or take discard, then swap or discard+reveal, pick a cell, confirm.
+ */
+async function playRound(tv, phonesById, options) {
+  const maxTurns = (options && options.maxTurns) || 120;
+  let turns = 0;
+  while (true) {
+    const v = await tvView(tv);
+    if (v.phase !== 'playing') break;
+    if (turns >= maxTurns) throw new Error('Runde nach ' + maxTurns + ' Zügen nicht beendet');
+    const curId = v.currentPlayerId;
+    const phone = phonesById[curId];
+    assert(!!phone, 'Handy für aktuellen Spieler ' + curId + ' vorhanden');
+    await phone.waitForFunction(
+      (currentId) => {
+        const h = window.__HILO_PHONE__;
+        if (!h || !h.isJoined()) return false;
+        const pv = h.getView();
+        if (!pv) return false;
+        if (pv.phase !== 'playing') return true;
+        return pv.currentPlayerId === currentId && pv.selfId === currentId && pv.pending === null;
+      },
+      curId,
+      { timeout: 30000 }
+    );
+    const before = await phoneView(phone);
+    if (before.phase !== 'playing') break;
+
+    // Greedy HiLo play: keep open values low, reveal hidden cards when the drawn
+    // card does not improve the layout, and only take a cheaper discard card.
+    const selfBefore = before.players.find((p) => p.id === before.selfId);
+    const openBefore = [];
+    for (let i = 0; i < selfBefore.grid.length; i++) {
+      const c = selfBefore.grid[i];
+      if (c.state === 'open' && c.card) openBefore.push({ i, value: c.card.value });
+    }
+    let maxOpen = -Infinity;
+    for (let i = 0; i < openBefore.length; i++) if (openBefore[i].value > maxOpen) maxOpen = openBefore[i].value;
+    const takeDiscard = !!before.discardTop && openBefore.length > 0 && before.discardTop.value < maxOpen && turns % 2 === 0;
+    if (takeDiscard) {
+      await phone.click('[data-dock="takeDiscard"]');
+    } else {
+      await phone.click('[data-dock="draw"]');
+    }
+    await phone.waitForFunction(
+      () => {
+        const h = window.__HILO_PHONE__;
+        const pv = h.getView();
+        return !!(pv && pv.pending && pv.pending.playerId === pv.selfId);
+      },
+      null,
+      { timeout: 20000 }
+    );
+
+    const pv = await phoneView(phone);
+    const self = pv.players.find((p) => p.id === pv.selfId);
+    const occupied = [];
+    const open = [];
+    const hidden = [];
+    for (let i = 0; i < self.grid.length; i++) {
+      if (self.grid[i].state !== 'empty') occupied.push(i);
+      if (self.grid[i].state === 'open' && self.grid[i].card) open.push({ i, value: self.grid[i].card.value });
+      if (self.grid[i].state === 'hidden') hidden.push(i);
+    }
+    assert(occupied.length > 0, 'Eigene Karte zum Tauschen vorhanden');
+    let bestOpen = null;
+    for (let i = 0; i < open.length; i++) {
+      if (!bestOpen || open[i].value > bestOpen.value) bestOpen = open[i];
+    }
+    const heldValue = pv.pending.card ? pv.pending.card.value : 0;
+    const improves = !!bestOpen && heldValue < bestOpen.value;
+
+    if (pv.pending.source === 'draw' && hidden.length > 0 && !improves) {
+      await phone.click('[data-dock="mode-discard"]');
+      const idx = hidden[turns % hidden.length];
+      await phone.click('.cell[data-cell="' + idx + '"]');
+      await phone.click('[data-dock="confirm"]');
+    } else {
+      // Swap into the highest open card, otherwise into the first occupied cell.
+      const idx = bestOpen ? bestOpen.i : occupied[0];
+      await phone.click('.cell[data-cell="' + idx + '"]');
+      await phone.click('[data-dock="confirm"]');
+    }
+
+    await phone.waitForFunction(
+      (prevId) => {
+        const h = window.__HILO_PHONE__;
+        const next = h.getView();
+        return !!(next && (next.phase !== 'playing' || next.currentPlayerId !== prevId));
+      },
+      curId,
+      { timeout: 25000 }
+    );
+    turns++;
+    if (options && typeof options.stopAfter === 'number' && turns >= options.stopAfter) break;
+  }
+  return turns;
+}
+
+async function main() {
+  const server = createStaticServer(dist);
+  await listen(server, PORT, '127.0.0.1');
+  let browser;
+  try {
+    // The container has no mDNS resolver, so Chromium's mDNS obfuscation of host
+    // ICE candidates would hide the local IP. Real phones/TVs do not need this.
+    browser = await chromium.launch({ headless: !HEADED, args: ['--disable-features=WebRtcHideLocalIpsWithMdns'] });
+  } catch (e) {
+    await new Promise((resolve) => server.close(resolve));
+    throw e;
+  }
+  const errors = [];
+  const attachErrors = (page, label) => {
+    page.on('pageerror', (err) => errors.push(label + ' pageerror: ' + err.message));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') errors.push(label + ' console: ' + msg.text());
+    });
+  };
+
+  const tvCtx = await browser.newContext({ viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 1, locale: 'de-DE' });
+  const phoneCtxs = [];
+  const tv = await tvCtx.newPage();
+  attachErrors(tv, 'TV');
+  const phonePages = [];
+
+  try {
+    step('TV laden und PeerJS-Host öffnen');
+    await tv.goto(BASE + '/');
+    await tv.waitForSelector('#lobbyTicket .ticket-head');
+    await tv.waitForFunction(() => {
+      const h = window.__HILO_TV__;
+      return !!(h && h.getHostStatus() === 'ready' && h.getRoomCode() && h.getRoomCode().length === 5);
+    }, null, { timeout: 45000 });
+    const code = await tv.evaluate(() => window.__HILO_TV__.getRoomCode());
+    const joinUrl = await tv.locator('#lobbyTicket').getAttribute('data-join-url');
+    assert(/^[A-Z2-9]{5}$/.test(code), 'Raumcode hat 5 Zeichen (' + code + ')');
+    assert(joinUrl && joinUrl.indexOf('join.html?room=' + code) >= 0, 'Beitritts-URL enthält join.html?room=' + code + ' (' + joinUrl + ')');
+    const qrCount = await tv.locator('#lobbyTicket svg, #lobbyTicket img, #lobbyTicket canvas').count();
+    assert(qrCount >= 1, 'QR-Code in der Lobby sichtbar');
+    ok('Host bereit, Raum ' + code + ', QR-Code vorhanden');
+    await tv.waitForTimeout(400);
+    await shot(tv, '01-tv-lobby-empty.png');
+
+    step('Drei Handys treten bei (2 per Code-Formular, 1 per Link)');
+    const names = ['Anna', 'Boris', 'Cem'];
+    for (let i = 0; i < 3; i++) {
+      const ctx = await browser.newContext({
+        viewport: { width: 390, height: 844 },
+        deviceScaleFactor: 2,
+        isMobile: true,
+        hasTouch: true,
+        locale: 'de-DE',
+      });
+      phoneCtxs.push(ctx);
+      const page = await ctx.newPage();
+      attachErrors(page, 'Handy ' + names[i]);
+      phonePages.push(page);
+    }
+    await phonePages[0].goto(BASE + '/join.html');
+    await phonePages[0].waitForSelector('#joinForm');
+    await shot(phonePages[0], '02-phone-join.png');
+    await joinByForm(phonePages[0], code, names[0]);
+    await joinByLink(phonePages[1], code, names[1]);
+    await joinByForm(phonePages[2], code, names[2]);
+
+    await tv.waitForFunction(() => {
+      const v = window.__HILO_TV__.getView();
+      return !!(v && v.players.length === 3 && v.players.every((p) => p.connected));
+    }, null, { timeout: 20000 });
+    const lobbyView = await tvView(tv);
+    assert(lobbyView.players.map((p) => p.name).join(',') === 'Anna,Boris,Cem', 'Spielerreihenfolge auf dem TV');
+    const startEnabled = await tv.locator('#startBtn').isEnabled();
+    assert(startEnabled, 'Start-Button ist aktiv');
+    ok('Lobby zeigt Anna, Boris, Cem; Start ist frei');
+    await tv.waitForTimeout(500);
+    await shot(tv, '03-tv-lobby-full.png');
+    await shot(phonePages[0], '04-phone-lobby.png');
+
+    const selfIds = [];
+    for (let i = 0; i < 3; i++) selfIds.push(await phonePages[i].evaluate(() => window.__HILO_PHONE__.getSelfId()));
+    assert(new Set(selfIds).size === 3, 'Handys haben unterschiedliche Spieler-IDs (' + selfIds.join(',') + ')');
+    const phonesById = {};
+    for (let i = 0; i < 3; i++) phonesById[selfIds[i]] = phonePages[i];
+
+    // Ein zweiter Versuch mit gleichem Namen muss abgelehnt werden.
+    const extraCtx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, locale: 'de-DE' });
+    phoneCtxs.push(extraCtx);
+    const extra = await extraCtx.newPage();
+    attachErrors(extra, 'Handy Doppelname');
+    await extra.goto(BASE + '/join.html?room=' + code);
+    await extra.fill('#nameInput', 'Anna');
+    await extra.click('#joinBtn');
+    await extra.waitForSelector('#joinError:not([hidden])', { timeout: 20000 });
+    const errText = await extra.locator('#joinError').textContent();
+    assert(errText && errText.toLowerCase().indexOf('name') >= 0, 'Doppelter Name wird abgelehnt (' + errText + ')');
+    await extra.close();
+    ok('Doppelter Name wird abgelehnt');
+
+    step('Host startet das Spiel, alle decken zwei Startkarten auf');
+    await tv.click('#startBtn');
+    await waitTvPhase(tv, 'reveal2', { roundNumber: 1 });
+    for (let i = 0; i < 3; i++) {
+      await waitPhonePhase(phonePages[i], 'reveal2');
+    }
+    const hiddenSecrecy = await phonePages[0].evaluate(() => {
+      const v = window.__HILO_PHONE__.getView();
+      return v.players.map((p) => ({
+        id: p.id,
+        hiddenWithCard: p.grid.filter((c) => c.state === 'hidden' && !!c.card).length,
+        hiddenWithoutCard: p.grid.filter((c) => c.state === 'hidden' && !c.card).length,
+      }));
+    });
+    const own = hiddenSecrecy.find((p) => p.id === selfIds[0]);
+    const others = hiddenSecrecy.filter((p) => p.id !== selfIds[0]);
+    assert(own.hiddenWithCard === 9, 'Eigenes Handy kennt alle 9 verdeckten Karten');
+    assert(others.every((p) => p.hiddenWithoutCard === 9 && p.hiddenWithCard === 0), 'Andere Spieler sind auf dem Handy ohne verdeckte Karten');
+    const tvHidden = await tv.evaluate(() => {
+      const v = window.__HILO_TV__.getView();
+      return v.players.every((p) => p.grid.filter((c) => c.state === 'hidden' && !!c.card).length === 0) && !v.drawPile;
+    });
+    assert(tvHidden, 'TV-View enthält keine verdeckten Karten und kein drawPile');
+    await shot(phonePages[0], '05-phone-reveal2.png');
+
+    await phonePages[0].waitForSelector('.cell.is-selectable[data-cell="0"]', { timeout: 30000 });
+    await phonePages[0].click('.cell.is-selectable[data-cell="0"]');
+    await phonePages[0].click('.cell.is-selectable[data-cell="1"]');
+    await shot(phonePages[0], '06-phone-reveal2-selected.png');
+    await phonePages[0].click('[data-dock="confirm"]');
+    await revealInitial(phonePages[1]);
+    await revealInitial(phonePages[2]);
+    await waitTvPhase(tv, 'playing', { roundNumber: 1 });
+    for (let i = 0; i < 3; i++) await waitPhonePhase(phonePages[i], 'playing');
+    const playView = await tvView(tv);
+    assert(!!playView.starterId && playView.currentPlayerId === playView.starterId, 'Starter ist am Zug');
+    const starterPlayer = playView.players.find((p) => p.id === playView.starterId);
+    const sums = playView.players.map((p) => p.grid.reduce((s, c) => s + (c.state === 'open' && c.card ? c.card.value : 0), 0));
+    const maxSum = Math.max.apply(null, sums);
+    assert(sums[playView.players.findIndex((p) => p.id === playView.starterId)] === maxSum, 'Höchste Startsume beginnt (' + sums.join(', ') + ')');
+    ok('Startkarten aufgedeckt, Starter ' + starterPlayer.name + ' (Summen ' + sums.join(', ') + ')');
+    await tv.waitForTimeout(500);
+    await shot(tv, '07-tv-playing-start.png');
+    const starterPhone = phonesById[playView.currentPlayerId];
+    await shot(starterPhone, '08-phone-turn-start.png');
+
+    step('Erste Runde über die Handy-Oberfläche spielen');
+    // Take one screenshot while a phone has drawn a card.
+    const tvBeforeLoop = await tvView(tv);
+    const curPhone = phonesById[tvBeforeLoop.currentPlayerId];
+    if (curPhone) {
+      await curPhone.click('[data-dock="draw"]');
+      await curPhone.waitForFunction(() => {
+        const h = window.__HILO_PHONE__;
+        const pv = h.getView();
+        return !!(pv && pv.pending && pv.pending.playerId === pv.selfId);
+      }, null, { timeout: 20000 });
+      await shot(curPhone, '08b-phone-pending-draw.png');
+      await curPhone.click('[data-dock="mode-discard"]');
+      await curPhone.waitForTimeout(200);
+      await shot(curPhone, '08c-phone-pending-discard-mode.png');
+      // Cancel the mode by selecting swap mode again; playRound will take over.
+      await curPhone.click('[data-dock="mode-swap"]');
+      // Swap back with a harmless card: choose the last occupied cell.
+      const pv = await phoneView(curPhone);
+      const self = pv.players.find((p) => p.id === pv.selfId);
+      let idx = 8;
+      for (let i = 8; i >= 0; i--) {
+        if (self.grid[i].state !== 'empty') { idx = i; break; }
+      }
+      await curPhone.click('.cell[data-cell="' + idx + '"]');
+      await curPhone.click('[data-dock="confirm"]');
+      const prevCur = tvBeforeLoop.currentPlayerId;
+      await curPhone.waitForFunction((prevId) => {
+        const h = window.__HILO_PHONE__;
+        const next = h.getView();
+        return !!(next && (next.phase !== 'playing' || next.currentPlayerId !== prevId));
+      }, prevCur, { timeout: 25000 });
+    }
+    let firstRoundAttempts = 0;
+    while (true) {
+      firstRoundAttempts++;
+      const turns = await playRound(tv, phonesById);
+      const afterRound = await tvView(tv);
+      if (afterRound.phase === 'roundEnd') {
+        ok('Runde beendet nach ' + (turns + 1) + ' Zügen (Wertung)');
+        break;
+      }
+      assert(afterRound.phase === 'gameOver', 'Runde endet mit roundEnd oder gameOver (' + afterRound.phase + ')');
+      ok('Runde beendet nach ' + (turns + 1) + ' Zügen – Gesamtstand über 99, Spielende');
+      await waitTvPhase(tv, 'gameOver');
+      await tv.waitForSelector('#resultOverlay:not([hidden]) [data-host="new-game"]', { timeout: 20000 });
+      for (let i = 0; i < 3; i++) {
+        await phonePages[i].waitForFunction(() => window.__HILO_PHONE__.getSheetMode() === 'gameover' && !document.getElementById('resultSheet').hidden, null, { timeout: 20000 });
+      }
+      const go = await tvView(tv);
+      assert(!!go.roundResult && go.roundResult.gameOver === true, 'gameOver-Ergebnis vorhanden');
+      assert(go.roundResult.championIds.length >= 1, 'Mindestens ein Sieger im gameOver-Ergebnis');
+      await tv.waitForTimeout(500);
+      await shot(tv, '09a-tv-game-over.png');
+      await shot(phonePages[0], '10a-phone-game-over.png');
+      if (firstRoundAttempts >= 4) throw new Error('Kein roundEnd ohne Spielende erreicht');
+      await tv.click('[data-host="new-game"]');
+      await waitTvPhase(tv, 'reveal2', { roundNumber: 1 });
+      for (let i = 0; i < 3; i++) await waitPhonePhase(phonePages[i], 'reveal2');
+      for (let i = 0; i < 3; i++) await revealInitial(phonePages[i]);
+      await waitTvPhase(tv, 'playing', { roundNumber: 1 });
+      for (let i = 0; i < 3; i++) await waitPhonePhase(phonePages[i], 'playing');
+    }
+
+    step('Rundenwertung auf TV und Handys prüfen');
+    await waitTvPhase(tv, 'roundEnd', { roundNumber: 1 });
+    for (let i = 0; i < 3; i++) {
+      await phonePages[i].waitForFunction(() => window.__HILO_PHONE__.getSheetMode() === 'round' && !document.getElementById('resultSheet').hidden, null, { timeout: 20000 });
+    }
+    const endView = await tvView(tv);
+    const rr = endView.roundResult;
+    assert(!!rr, 'roundResult vorhanden');
+    const raw = endView.players.map((p) => p.grid.reduce((s, c) => s + (c.card ? c.card.value : 0), 0));
+    const enderIdx = endView.players.findIndex((p) => p.id === rr.enderId);
+    assert(enderIdx >= 0, 'Runden-Ender gefunden');
+    const expected = roundPoints(raw, enderIdx);
+    for (let i = 0; i < endView.players.length; i++) {
+      const res = rr.results[i];
+      assert(res.raw === raw[i], 'Rohsumme ' + endView.players[i].name + ': ' + res.raw + ' = ' + raw[i]);
+      assert(res.points === expected.eff[i], 'Rundenpunkte ' + endView.players[i].name + ': ' + res.points + ' = ' + expected.eff[i]);
+      const tot = rr.totals[endView.players[i].id];
+      assert(tot === expected.eff[i], 'Gesamtstand ' + endView.players[i].name + ': ' + tot + ' = ' + expected.eff[i]);
+    }
+    assert(rr.results[enderIdx].doubled === expected.doubled, 'Verdopplung des Enders stimmt mit der Regel überein');
+    assert(rr.gameOver === false, 'Spiel ist nach Runde 1 noch nicht vorbei');
+    ok('Wertung stimmt: Summen ' + raw.join(', ') + ' → Punkte ' + rr.results.map((r) => r.points).join(', ') + (expected.doubled ? ' (Ender verdoppelt)' : ' (Ender nicht verdoppelt)'));
+    await tv.waitForTimeout(700);
+    await shot(tv, '09-tv-round-end.png');
+    await shot(phonePages[0], '10-phone-round-result.png');
+    const tvResVisible = await tv.locator('#resultOverlay').isVisible();
+    assert(tvResVisible, 'TV zeigt die Rundenwertung');
+
+    step('Reconnect: Handy von Boris neu laden, gleicher Platz bleibt');
+    const borisBefore = await phoneView(phonePages[1]);
+    const borisSelfId = selfIds[1];
+    const borisName = borisBefore.players.find((p) => p.id === borisSelfId).name;
+    const borisTotal = borisBefore.players.find((p) => p.id === borisSelfId).total;
+    await phonePages[1].reload();
+    await phonePages[1].waitForFunction(
+      (id) => {
+        const h = window.__HILO_PHONE__;
+        if (!h || !h.isJoined()) return false;
+        const v = h.getView();
+        return !!(v && v.phase === 'roundEnd' && v.selfId === id);
+      },
+      borisSelfId,
+      { timeout: 45000 }
+    );
+    const borisAfter = await phoneView(phonePages[1]);
+    assert(borisAfter.selfId === borisSelfId, 'Boris hat nach Reload dieselbe Spieler-ID');
+    assert(borisAfter.players.length === 3, 'Nach Reload sind weiterhin 3 Spieler am Tisch');
+    const borisAfterSelf = borisAfter.players.find((p) => p.id === borisSelfId);
+    assert(borisAfterSelf.name === borisName && borisAfterSelf.total === borisTotal, 'Name und Punktestand bleiben erhalten');
+    assert(borisAfterSelf.connected === true, 'Boris ist wieder als verbunden markiert');
+    const tvAfterReconnect = await tvView(tv);
+    assert(tvAfterReconnect.players.length === 3 && tvAfterReconnect.players.every((p) => p.connected), 'TV sieht alle 3 Spieler online');
+    assert((await phonePages[1].evaluate(() => window.__HILO_PHONE__.getSheetMode())) === 'round', 'Wertung erscheint nach Reconnect wieder');
+    ok('Reload → automatischer Reconnect mit gleicher ID, Name, Stand');
+
+    step('Nächste Runde starten und anspielen');
+    await tv.click('[data-host="next-round"]');
+    await waitTvPhase(tv, 'reveal2', { roundNumber: 2 });
+    for (let i = 0; i < 3; i++) {
+      await phonePages[i].waitForFunction(
+        () => {
+          const h = window.__HILO_PHONE__;
+          const v = h.getView();
+          return !!(h.isJoined() && v && v.phase === 'reveal2' && v.roundNumber === 2);
+        },
+        null,
+        { timeout: 30000 }
+      );
+      assert((await phonePages[i].locator('#resultSheet').isHidden()), 'Ergebnis-Sheet ist in Runde 2 geschlossen');
+    }
+    assert((await tv.locator('#resultOverlay').isHidden()), 'TV-Ergebnisoverlay ist geschlossen');
+    for (let i = 0; i < 3; i++) await revealInitial(phonePages[i]);
+    await waitTvPhase(tv, 'playing', { roundNumber: 2 });
+    for (let i = 0; i < 3; i++) await waitPhonePhase(phonePages[i], 'playing');
+    const round2Start = await tvView(tv);
+    assert(round2Start.roundNumber === 2 && round2Start.players.every((p) => p.total === rr.totals[p.id]), 'Gesamtstände bleiben in Runde 2 erhalten');
+    await tv.waitForTimeout(400);
+    await shot(tv, '11-tv-round2.png');
+    await shot(phonePages[0], '12-phone-round2.png');
+    const turns2 = await playRound(tv, phonesById, { stopAfter: 2 });
+    const afterTwo = await tvView(tv);
+    assert(afterTwo.roundNumber === 2, 'Runde 2 läuft weiter');
+    assert(afterTwo.players.every((p) => p.total === rr.totals[p.id]), 'Punkte ändern sich erst am Rundenende');
+    ok('Runde 2 gestartet, ' + turns2 + ' Züge gespielt');
+
+    step('Runde 2 zu Ende spielen und Spielende prüfen (Gesamtstand über 99)');
+    // Put every total near the limit via the host debug handle so that the
+    // next completed round ends the game (the 99+ rule is also unit-tested).
+    let gameOverReached = false;
+    for (let attempt = 0; attempt < 3 && !gameOverReached; attempt++) {
+      await tv.evaluate(() => {
+        const st = window.__HILO_TV__.host.getState();
+        Object.keys(st.totals).forEach((id) => { st.totals[id] = 99; });
+      });
+      const moreTurns = await playRound(tv, phonesById);
+      const endState = await tvView(tv);
+      if (endState.phase === 'gameOver') {
+        gameOverReached = true;
+        ok('Spielende nach ' + moreTurns + ' weiteren Zügen: jemand hat über 99 Punkte');
+        break;
+      }
+      assert(endState.phase === 'roundEnd', 'Runde endet mit roundEnd oder gameOver (' + endState.phase + ')');
+      // Extremely rare: nobody scored above 0. Start another round and retry.
+      await tv.click('[data-host="next-round"]');
+      const nextNum = endState.roundNumber + 1;
+      await waitTvPhase(tv, 'reveal2', { roundNumber: nextNum });
+      for (let i = 0; i < 3; i++) await waitPhonePhase(phonePages[i], 'reveal2');
+      for (let i = 0; i < 3; i++) await revealInitial(phonePages[i]);
+      await waitTvPhase(tv, 'playing', { roundNumber: nextNum });
+      for (let i = 0; i < 3; i++) await waitPhonePhase(phonePages[i], 'playing');
+    }
+    assert(gameOverReached, 'Spielende wurde erreicht');
+    await waitTvPhase(tv, 'gameOver');
+    await tv.waitForSelector('#resultOverlay:not([hidden]) [data-host="new-game"]', { timeout: 20000 });
+    for (let i = 0; i < 3; i++) {
+      await phonePages[i].waitForFunction(() => window.__HILO_PHONE__.getSheetMode() === 'gameover' && !document.getElementById('resultSheet').hidden, null, { timeout: 20000 });
+    }
+    const goView = await tvView(tv);
+    const goResult = goView.roundResult;
+    assert(!!goResult && goResult.gameOver === true, 'gameOver-Ergebnis auf dem TV');
+    const minTotal = Math.min.apply(null, goView.players.map((p) => p.total));
+    assert(goResult.minTotal === minTotal, 'Niedrigster Gesamtstand stimmt (' + goResult.minTotal + ')');
+    const expectedChampions = goView.players.filter((p) => p.total === minTotal).map((p) => p.id).sort();
+    assert(goResult.championIds.slice().sort().join(',') === expectedChampions.join(','), 'Sieger sind alle Spieler mit dem niedrigsten Gesamtstand');
+    assert(goView.history.length >= 2, 'Rundenverlauf enthält mindestens zwei Runden');
+    assert(goView.players.some((p) => p.total > 99), 'Mindestens ein Gesamtstand liegt über 99');
+    ok('Spielende korrekt: Sieger ' + goResult.championIds.join(', ') + ' bei ' + minTotal + ' Punkten');
+    await tv.waitForTimeout(500);
+    await shot(tv, '13-tv-game-over.png');
+    await shot(phonePages[0], '14-phone-game-over.png');
+
+    // Sheet schließen und über den Dock-Button wieder öffnen.
+    await phonePages[0].click('[data-sheet="close"]');
+    await phonePages[0].waitForFunction(() => window.__HILO_PHONE__.getSheetMode() === 'hidden' && document.getElementById('resultSheet').hidden, null, { timeout: 5000 });
+    await phonePages[0].click('[data-dock="show-result"]');
+    await phonePages[0].waitForFunction(() => window.__HILO_PHONE__.getSheetMode() === 'gameover' && !document.getElementById('resultSheet').hidden, null, { timeout: 5000 });
+    ok('Spielende-Sheet lässt sich schließen und wieder öffnen');
+
+    step('Neues Spiel starten');
+    await tv.click('[data-host="new-game"]');
+    await waitTvPhase(tv, 'reveal2', { roundNumber: 1 });
+    for (let i = 0; i < 3; i++) {
+      await phonePages[i].waitForFunction(() => {
+        const h = window.__HILO_PHONE__;
+        const v = h.getView();
+        return !!(h.isJoined() && v && v.phase === 'reveal2' && v.roundNumber === 1 && v.players.every((p) => p.total === 0));
+      }, null, { timeout: 20000 });
+      assert((await phonePages[i].locator('#resultSheet').isHidden()), 'Game-over-Sheet ist nach neuem Spiel geschlossen');
+    }
+    assert((await tv.locator('#resultOverlay').isHidden()), 'TV-Overlay ist nach neuem Spiel geschlossen');
+    const newView = await tvView(tv);
+    assert(newView.players.every((p) => p.total === 0) && newView.history.length === 0, 'Neues Spiel setzt Gesamtstände und Verlauf zurück');
+    ok('Neues Spiel startet bei Runde 1 mit 0 Punkten');
+
+    step('Konsolenfehler prüfen');
+    if (errors.length > 0) {
+      throw new Error('Browserfehler:\n' + errors.join('\n'));
+    }
+    ok('Keine Konsolen- oder Seitenfehler');
+
+    console.log('\nE2E BESTANDEN. Screenshots: ' + path.relative(root, shotsDir));
+  } finally {
+    await browser.close().catch(() => {});
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+main().catch(function (err) {
+  console.error('\nE2E FEHLGESCHLAGEN:\n' + (err && err.stack ? err.stack : err));
+  process.exitCode = 1;
+});
