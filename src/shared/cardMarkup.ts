@@ -90,8 +90,8 @@ const BACK_MAZE =
 const CARD_BASE: { [key in CardColor]: string } = {
   red: '#d51c20',
   orange: '#ef7a1c',
-  yellow: '#f6c600',
-  lime: '#a4c627',
+  yellow: '#f5b90f',
+  lime: '#93c62b',
   green: '#0a8538',
   blue: '#0f85d0',
   navy: '#1c3b95',
@@ -121,12 +121,12 @@ function patternDef(color: CardColor): string {
   } else if (color === 'yellow') {
     inner =
       '<pattern id="' + id + '" width="44.8" height="44.8" patternUnits="userSpaceOnUse">' +
-      '<path d="' + YELLOW_MAZE + '" fill="none" stroke="#ffe153" stroke-width="3.5" stroke-linecap="square"/>' +
+      '<path d="' + YELLOW_MAZE + '" fill="none" stroke="#ffda55" stroke-width="3.5" stroke-linecap="square"/>' +
       '</pattern>';
   } else if (color === 'lime') {
     inner =
       '<pattern id="' + id + '" width="56" height="56" patternUnits="userSpaceOnUse">' +
-      '<g fill="none" stroke="#d5ea62" stroke-width="3.2" stroke-linejoin="miter" stroke-linecap="butt">' +
+      '<g fill="none" stroke="#c6ea66" stroke-width="3.2" stroke-linejoin="miter" stroke-linecap="butt">' +
       '<path d="' + LIME_BRACKET + '"/>' +
       '<path d="' + LIME_BRACKET + '" transform="translate(28 0) rotate(90 14 14)"/>' +
       '<path d="' + LIME_BRACKET + '" transform="translate(28 28) rotate(180 14 14)"/>' +
@@ -393,5 +393,33 @@ export function brandMarkHtml(): string {
     '<use xlink:href="#hilo-logo-art"/>' +
     '</svg>' +
     '</span>'
+  );
+}
+
+// Monochrome silhouette layers for the large, tone-on-tone felt embossing.
+function logoDebossShapes(color: string, arrowColor: string): string {
+  return (
+    '<g fill="' + color + '" stroke="' + color + '" stroke-width="11" stroke-linejoin="round" stroke-linecap="round">' +
+    '<text x="20" y="92" font-family="' + LOGO_FONT + '" font-weight="900" font-style="italic" font-size="88" letter-spacing="-1.8">Hi</text>' +
+    '<text x="204" y="92" font-family="' + LOGO_FONT + '" font-weight="900" font-style="italic" font-size="88" letter-spacing="-2.8">Lo</text>' +
+    '<rect x="131" y="22" width="66" height="72" rx="12" fill="' + arrowColor + '" stroke-width="4"/>' +
+    '<path d="' + LOGO_UP + '" fill="' + color + '" stroke="none"/>' +
+    '<path d="' + LOGO_DOWN + '" fill="' + color + '" stroke="none"/>' +
+    '</g>'
+  );
+}
+
+/**
+ * Huge HiLo logo pressed into the green felt: no extra layout space, no colour.
+ * Dark upper-left edge, soft lower-right highlight and a slightly deeper body
+ * make it read as an embossing/debossing in the table cloth.
+ */
+export function feltLogoHtml(): string {
+  return (
+    '<svg class="felt-logo-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 336 108" preserveAspectRatio="xMidYMid meet" aria-hidden="true" focusable="false">' +
+    '<g transform="translate(1.6 2.1)" opacity="0.4">' + logoDebossShapes('#4d8d75', '#5b9a82') + '</g>' +
+    '<g transform="translate(-1.4 -1.7)" opacity="0.5">' + logoDebossShapes('#02140e', '#031811') + '</g>' +
+    '<g opacity="0.62">' + logoDebossShapes('#0b3024', '#1c5140') + '</g>' +
+    '</svg>'
   );
 }

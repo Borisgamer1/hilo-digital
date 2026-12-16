@@ -56,8 +56,8 @@
   left: 0;
   transform-style: preserve-3d;
   -webkit-transform-style: preserve-3d;
-  transition: transform 0.5s cubic-bezier(0.2, 0.8, 0.2, 1);
-  -webkit-transition: -webkit-transform 0.5s cubic-bezier(0.2, 0.8, 0.2, 1);
+  transition: transform 0.55s cubic-bezier(0.2, 0.8, 0.2, 1) var(--flip-delay, 0ms);
+  -webkit-transition: -webkit-transform 0.55s cubic-bezier(0.2, 0.8, 0.2, 1) var(--flip-delay, 0ms);
   transform: rotateY(0deg);
   -webkit-transform: rotateY(0deg);
 }
@@ -160,8 +160,8 @@
 
 .color-red { --card-ink: #c2141a; }
 .color-orange { --card-ink: #cf5a08; }
-.color-yellow { --card-ink: #cf9400; }
-.color-lime { --card-ink: #6f8c0d; }
+.color-yellow { --card-ink: #c68c00; }
+.color-lime { --card-ink: #5f9012; }
 .color-green { --card-ink: #056b2a; }
 .color-blue { --card-ink: #0767ad; }
 .color-navy { --card-ink: #143083; }
@@ -175,10 +175,10 @@
 
 /* Shared one-shot card motions (transform and opacity only). */
 .card.is-swapping {
-  animation: cardPop 0.36s cubic-bezier(0.2, 0.8, 0.2, 1);
+  animation: cardPop 0.42s cubic-bezier(0.2, 0.8, 0.2, 1) var(--swap-delay, 0ms);
 }
 .card.is-revealed {
-  animation: cardRevealLift 0.58s cubic-bezier(0.2, 0.8, 0.2, 1);
+  animation: cardRevealLift 0.74s cubic-bezier(0.2, 0.8, 0.2, 1) var(--reveal-delay, 0ms);
 }
 @keyframes cardPop {
   0% { transform: scale(0.9); -webkit-transform: scale(0.9); }

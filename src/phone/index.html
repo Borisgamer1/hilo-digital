@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0c1511">
+<meta name="theme-color" content="#0b1310">
 <title>HiLo – Mitspielen</title>
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="assets/phone.css">
@@ -11,7 +11,10 @@
 <body>
 <div class="app" id="app">
   <section class="join-screen" id="joinScreen">
-    <div class="join-brand" id="joinBrand"></div>
+    <div class="join-top">
+      <div class="join-brand" id="joinBrand"></div>
+      <button class="icon-btn fs-btn" id="joinFsBtn" type="button" aria-label="Vollbild" title="Vollbild"></button>
+    </div>
     <div class="join-fan" id="joinFan" aria-hidden="true"></div>
     <h1 class="join-title">Mitspielen</h1>
     <form class="join-form" id="joinForm" novalidate>
@@ -33,8 +36,9 @@
       <div class="game-brand" id="gameBrand"></div>
       <div class="header-round" id="headerRound">Runde 1</div>
       <div class="header-right">
-        <span class="room-pill" id="roomPill"></span>
+        <span class="room-code" id="roomPill"></span>
         <span class="conn-dot" id="connDot" title="Verbunden"></span>
+        <button class="icon-btn fs-btn" id="gameFsBtn" type="button" aria-label="Vollbild" title="Vollbild"></button>
       </div>
     </header>
     <div class="self-bar" id="selfBar"></div>
@@ -44,6 +48,7 @@
     <div class="dock" id="dock"></div>
   </section>
 
+  <div class="fx-layer" id="fxLayer" aria-hidden="true"></div>
   <div class="sheet-layer" id="resultSheet" hidden></div>
   <div class="reconnect" id="reconnectOverlay" hidden></div>
   <div class="toast" id="toast" role="status"></div>

@@ -12,7 +12,7 @@ import {
   peerIdForRoom,
   safeParseMessage,
 } from '../shared/protocol';
-import { MAX_NAME_LENGTH } from '../shared/engine';
+import { GameEvent, MAX_NAME_LENGTH } from '../shared/engine';
 
 // ---------------------------------------------------------------------------
 // DOM handles
@@ -26,6 +26,7 @@ function byId<T extends HTMLElement>(id: string): T {
 
 const joinScreen = byId<HTMLElement>('joinScreen');
 const joinBrand = byId<HTMLElement>('joinBrand');
+const joinFsBtn = byId<HTMLButtonElement>('joinFsBtn');
 const joinFan = byId<HTMLElement>('joinFan');
 const joinForm = byId<HTMLFormElement>('joinForm');
 const roomInput = byId<HTMLInputElement>('roomInput');
@@ -35,6 +36,7 @@ const joinBtn = byId<HTMLButtonElement>('joinBtn');
 
 const gameScreen = byId<HTMLElement>('gameScreen');
 const gameBrand = byId<HTMLElement>('gameBrand');
+const gameFsBtn = byId<HTMLButtonElement>('gameFsBtn');
 const headerRound = byId<HTMLElement>('headerRound');
 const roomPill = byId<HTMLElement>('roomPill');
 const connDot = byId<HTMLElement>('connDot');
@@ -47,6 +49,7 @@ const dock = byId<HTMLElement>('dock');
 const resultSheet = byId<HTMLElement>('resultSheet');
 const reconnectOverlay = byId<HTMLElement>('reconnectOverlay');
 const toastEl = byId<HTMLElement>('toast');
+const fxLayer = byId<HTMLElement>('fxLayer');
 
 // ---------------------------------------------------------------------------
 // State
@@ -118,6 +121,12 @@ let toastTimer: number | null = null;
 let lastReconnectSig = '';
 
 let cellRefs: CellRef[] = [];
+
+let sheetTimer: number | null = null;
+let nextFlipDelays: { [cell: number]: number } = {};
+let roundDealPending = false;
+let skipSheetDelayOnce = false;
+const PHONE_EASE = 'cubic-bezier(0.2, 0.8, 0.2, 1)';
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -211,6 +220,59 @@ function clearLockTimer(): void {
   }
 }
 
+function clearSheetTimer(): void {
+  if (sheetTimer) {
+    window.clearTimeout(sheetTimer);
+    sheetTimer = null;
+  }
+}
+
+function fullscreenSupported(): boolean {
+  const rootEl: any = document.documentElement;
+  return !!(rootEl.requestFullscreen || rootEl.webkitRequestFullscreen);
+}
+
+function isPhoneFullscreen(): boolean {
+  const doc: any = document;
+  return !!(doc.fullscreenElement || doc.webkitFullscreenElement);
+}
+
+function togglePhoneFullscreen(): void {
+  const doc: any = document;
+  const rootEl: any = document.documentElement;
+  try {
+    if (!isPhoneFullscreen()) {
+      if (rootEl.requestFullscreen) {
+        const p = rootEl.requestFullscreen();
+        if (p && p.catch) p.catch(function () { /* ignore */ });
+      } else if (rootEl.webkitRequestFullscreen) {
+        rootEl.webkitRequestFullscreen();
+      }
+    } else if (doc.exitFullscreen) {
+      const p2 = doc.exitFullscreen();
+      if (p2 && p2.catch) p2.catch(function () { /* ignore */ });
+    } else if (doc.webkitExitFullscreen) {
+      doc.webkitExitFullscreen();
+    }
+  } catch (e) { /* ignore */ }
+}
+
+function updateFsButtons(): void {
+  const on = isPhoneFullscreen();
+  const icon = iconSvg(on ? 'expandOff' : 'fullscreen');
+  const label = on ? 'Vollbild beenden' : 'Vollbild';
+  const supported = fullscreenSupported();
+  const btns = [joinFsBtn, gameFsBtn];
+  let i = 0;
+  for (i = 0; i < btns.length; i++) {
+    const btn = btns[i];
+    btn.innerHTML = icon;
+    btn.setAttribute('aria-label', label);
+    btn.setAttribute('title', label);
+    btn.hidden = !supported;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Join screen
 // ---------------------------------------------------------------------------
@@ -261,6 +323,7 @@ function failJoin(message: string): void {
   connState = 'idle';
   joinAttempt = 0;
   pendingJoin = null;
+  clearSheetTimer();
   if (room) roomInput.value = room;
   if (name) nameInput.value = name;
   joinErrorText = message;
@@ -336,10 +399,14 @@ function handleWelcome(msg: any): void {
   }
   actionLock = false;
   clearLockTimer();
+  clearSheetTimer();
   lastSeen = Date.now();
   sheetKeySeen = '';
   lastPendingKey = '';
   sheetMode = 'hidden';
+  nextFlipDelays = {};
+  roundDealPending = false;
+  skipSheetDelayOnce = true;
   selectedCells = [];
   lastKind = 'none';
   drawMode = 'swap';
@@ -592,11 +659,18 @@ function handleMessage(msg: any): void {
   if (t === 'state') {
     if (!joined || !msg.view) return;
     const nextView = msg.view as GameView;
+    const prevView = view;
+    const beforeRects = capturePhoneRects();
+    const events = collectNewEvents(prevView, nextView);
     view = nextView;
     if (nextView.selfId) selfId = nextView.selfId;
     actionLock = false;
     clearLockTimer();
+    preparePhoneAnimations(prevView, nextView, events);
     renderAll();
+    runPhoneAnimations(prevView, nextView, events, beforeRects);
+    nextFlipDelays = {};
+    roundDealPending = false;
     return;
   }
   if (t === 'rejected') {
@@ -607,7 +681,10 @@ function handleMessage(msg: any): void {
     actionLock = false;
     clearLockTimer();
     showToast(msg.message || 'Fehlgeschlagen.');
-    if (joined && view) renderDock();
+    if (joined && view) {
+      renderDock();
+      updatePileActionability();
+    }
   }
 }
 
@@ -629,9 +706,13 @@ function sendAction(action: any): void {
   lockTimer = window.setTimeout(function () {
     lockTimer = null;
     actionLock = false;
-    if (joined && view) renderDock();
+    if (joined && view) {
+      renderDock();
+      updatePileActionability();
+    }
   }, 3500);
   renderDock();
+  updatePileActionability();
 }
 
 // ---------------------------------------------------------------------------
@@ -685,6 +766,423 @@ function syncSelection(): void {
     lastKind = kind;
   }
   selectedCells = getInteraction().selected;
+}
+
+function collectNewEvents(prev: GameView | null, next: GameView): GameEvent[] {
+  if (!prev) return [];
+  if (next.eventSeq >= prev.eventSeq) {
+    const out: GameEvent[] = [];
+    let i = 0;
+    for (i = 0; i < next.events.length; i++) {
+      if (next.events[i].seq > prev.eventSeq) out.push(next.events[i]);
+    }
+    return out;
+  }
+  return next.events.slice();
+}
+
+function hasDealEvent(events: GameEvent[]): boolean {
+  let i = 0;
+  for (i = 0; i < events.length; i++) {
+    const t = events[i].type;
+    if (t === 'start' || t === 'nextRound' || t === 'newGame') return true;
+  }
+  return false;
+}
+
+function motionOkPhone(): boolean {
+  return !(typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+}
+
+interface RectBox {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+interface PhoneRects {
+  draw: RectBox | null;
+  discard: RectBox | null;
+  hold: RectBox | null;
+  cells: (RectBox | null)[];
+}
+
+function phoneRect(el: Element | null): RectBox | null {
+  if (!el) return null;
+  const r = el.getBoundingClientRect();
+  if (r.width <= 0 || r.height <= 0) return null;
+  return { x: r.left, y: r.top, w: r.width, h: r.height };
+}
+
+function centeredCardRect(r: RectBox | null, w: number): RectBox | null {
+  if (!r) return null;
+  const ww = Math.min(r.w, w);
+  const hh = ww * 1.54;
+  return { x: r.x + (r.w - ww) / 2, y: r.y + (r.h - hh) / 2, w: ww, h: hh };
+}
+
+function capturePhoneRects(): PhoneRects {
+  const cells: (RectBox | null)[] = [];
+  let i = 0;
+  for (i = 0; i < 9; i++) {
+    cells.push(phoneRect(board.querySelector('.cell[data-cell="' + String(i) + '"]')));
+  }
+  const holdCard = phoneRect(tableStrip.querySelector('.table-hold .card'));
+  const holdVisual = phoneRect(tableStrip.querySelector('.table-hold .hold-visual'));
+  return {
+    draw: phoneRect(tableStrip.querySelector('[data-pile="draw"] .pile-visual')),
+    discard: phoneRect(tableStrip.querySelector('[data-pile="discard"] .pile-visual')),
+    hold: holdCard || centeredCardRect(holdVisual, 54),
+    cells: cells,
+  };
+}
+
+function holdTargetRect(): RectBox | null {
+  const card = phoneRect(tableStrip.querySelector('.table-hold .card'));
+  if (card) return card;
+  return centeredCardRect(phoneRect(tableStrip.querySelector('.table-hold .hold-visual')), 54);
+}
+
+function discardTargetRect(): RectBox | null {
+  return phoneRect(tableStrip.querySelector('[data-pile="discard"] .pile-visual'));
+}
+
+function preparePhoneAnimations(prev: GameView | null, next: GameView, events: GameEvent[]): void {
+  nextFlipDelays = {};
+  roundDealPending = !!prev && hasDealEvent(events);
+  if (!prev || !motionOkPhone()) return;
+  const self = next.selfId || '';
+  let offset = 0;
+  let i = 0;
+  for (i = 0; i < events.length; i++) {
+    const ev = events[i];
+    if ((ev.playerId || '') !== self) continue;
+    if (ev.type === 'initialReveal' && ev.cells) {
+      let k = 0;
+      for (k = 0; k < ev.cells.length; k++) {
+        nextFlipDelays[ev.cells[k]] = 90 + offset + k * 280;
+      }
+      offset += ev.cells.length * 280;
+    } else if (ev.type === 'discardReveal' && ev.cells && ev.cells.length > 0) {
+      nextFlipDelays[ev.cells[0]] = 330;
+    }
+  }
+}
+
+function animatePhoneCard(el: HTMLElement, from: RectBox, to: RectBox, opts: { duration?: number; delay?: number; arc?: number; rot?: number; flip?: boolean }): void {
+  if (!motionOkPhone() || !el || !(el as any).animate) return;
+  const dx = from.x + from.w / 2 - (to.x + to.w / 2);
+  const dy = from.y + from.h / 2 - (to.y + to.h / 2);
+  const arc = opts.arc !== undefined ? opts.arc : -38;
+  const rot = opts.rot || 0;
+  const dur = opts.duration || 560;
+  const delay = opts.delay || 0;
+  const startScale = Math.max(0.35, Math.min(2.1, from.w / Math.max(to.w, 1)));
+  const midScale = startScale + (1 - startScale) * 0.55 + 0.04;
+  const kf = [
+    { transform: 'translate(' + dx + 'px,' + dy + 'px) rotate(' + rot + 'deg) scale(' + startScale.toFixed(3) + ')', opacity: 0.86 },
+    { transform: 'translate(' + (dx * 0.46) + 'px,' + (dy * 0.46 + arc) + 'px) rotate(' + (rot * 0.4) + 'deg) scale(' + midScale.toFixed(3) + ')', opacity: 1, offset: 0.52 },
+    { transform: 'translate(0px,0px) rotate(0deg) scale(1)', opacity: 1 },
+  ];
+  const anim = (el as any).animate(kf, { duration: dur, delay: delay, easing: PHONE_EASE, fill: 'both' });
+  const clearAnim = function (): void {
+    try { if (anim && anim.cancel) anim.cancel(); } catch (e) { /* ignore */ }
+  };
+  if (anim && anim.finished && anim.finished.then) anim.finished.then(clearAnim, clearAnim);
+  if (opts.flip) {
+    const inner = el.querySelector('.card-inner') as HTMLElement | null;
+    if (inner && (inner as any).animate) {
+      const flipAnim = (inner as any).animate(
+        [{ transform: 'rotateY(0deg)' }, { transform: 'rotateY(180deg)' }],
+        { duration: Math.round(dur * 0.62), delay: delay + Math.round(dur * 0.12), easing: PHONE_EASE, fill: 'both' }
+      );
+      const clearFlip = function (): void {
+        try { if (flipAnim && flipAnim.cancel) flipAnim.cancel(); } catch (e) { /* ignore */ }
+      };
+      if (flipAnim && flipAnim.finished && flipAnim.finished.then) flipAnim.finished.then(clearFlip, clearFlip);
+    }
+  }
+}
+
+function spawnPhoneGhost(card: Card | null, from: RectBox, to: RectBox, opts: { delay?: number; duration?: number; rot?: number; spin?: number; faceUp?: boolean; flip?: boolean; arc?: number }): void {
+  if (!motionOkPhone() || !from || !to) return;
+  const wrap = document.createElement('div');
+  wrap.className = 'fx-card';
+  wrap.style.width = String(to.w) + 'px';
+  wrap.style.height = String(to.h) + 'px';
+  wrap.style.fontSize = String(to.w / 10) + 'px';
+  const flip = !!(opts.flip && card);
+  wrap.innerHTML = '<div class="card' + (opts.faceUp && card && !flip ? ' is-faceup' : '') + '">' + cardInnerHtml(card) + '</div>';
+  fxLayer.appendChild(wrap);
+
+  const startX = from.x + (from.w - to.w) / 2;
+  const startY = from.y + (from.h - to.h) / 2;
+  const midX = startX + (to.x - startX) * 0.5;
+  const midY = startY + (to.y - startY) * 0.5 + (opts.arc !== undefined ? opts.arc : -42);
+  const rot = opts.rot || 0;
+  const spin = opts.spin || 0;
+  const delay = opts.delay || 0;
+  const duration = opts.duration || 580;
+  const startScale = Math.max(0.35, Math.min(2.2, from.w / Math.max(to.w, 1)));
+  const midScale = startScale + (1 - startScale) * 0.55 + 0.04;
+
+  const remove = function (): void {
+    if (wrap.parentNode) wrap.parentNode.removeChild(wrap);
+  };
+  if (!(wrap as any).animate) {
+    remove();
+    return;
+  }
+  if (flip) {
+    const inner = wrap.querySelector('.card-inner') as HTMLElement | null;
+    const cEl = wrap.querySelector('.card') as HTMLElement | null;
+    if (inner && (inner as any).animate) {
+      (inner as any).animate(
+        [{ transform: 'rotateY(0deg)' }, { transform: 'rotateY(180deg)' }],
+        {
+          duration: Math.round(duration * 0.62),
+          delay: delay + Math.round(duration * 0.12),
+          easing: PHONE_EASE,
+          fill: 'both',
+        }
+      );
+    } else if (cEl) {
+      cEl.classList.add('is-faceup');
+    }
+  }
+  const kf = [
+    { transform: 'translate(' + startX + 'px,' + startY + 'px) rotate(' + rot + 'deg) scale(' + startScale.toFixed(3) + ')', opacity: 0.88 },
+    { transform: 'translate(' + midX + 'px,' + midY + 'px) rotate(' + (rot + spin * 0.45) + 'deg) scale(' + midScale.toFixed(3) + ')', opacity: 1, offset: 0.52 },
+    { transform: 'translate(' + to.x + 'px,' + to.y + 'px) rotate(' + (rot + spin) + 'deg) scale(1)', opacity: 1 },
+  ];
+  const anim = (wrap as any).animate(kf, { duration: duration, delay: delay, easing: PHONE_EASE, fill: 'both' });
+  if (anim && anim.finished && anim.finished.then) anim.finished.then(remove, remove);
+  else window.setTimeout(remove, delay + duration + 100);
+}
+
+function pulsePilePhone(which: 'draw' | 'discard', cls: string, ms: number, delayMs?: number): void {
+  if (!motionOkPhone()) return;
+  const vis = tableStrip.querySelector('.table-pile[data-pile="' + which + '"] .pile-visual') as HTMLElement | null;
+  if (!vis) return;
+  const delay = delayMs || 0;
+  vis.classList.remove(cls);
+  if (delay > 0) vis.style.setProperty('--pile-delay', String(delay) + 'ms');
+  else vis.style.removeProperty('--pile-delay');
+  void vis.offsetWidth;
+  vis.classList.add(cls);
+  window.setTimeout(function () {
+    vis.classList.remove(cls);
+    vis.style.removeProperty('--pile-delay');
+  }, ms + delay + 80);
+}
+
+function animatePhoneDeal(): void {
+  if (!motionOkPhone()) return;
+  const cards = board.querySelectorAll('.cell .card');
+  let k = 0;
+  for (k = 0; k < cards.length; k++) {
+    const el = cards[k] as HTMLElement;
+    el.classList.add('is-dealing');
+    el.style.setProperty('--deal-delay', String(Math.min(k * 34, 300)) + 'ms');
+  }
+  window.setTimeout(function () {
+    let j = 0;
+    for (j = 0; j < cards.length; j++) {
+      const el = cards[j] as HTMLElement;
+      el.classList.remove('is-dealing');
+      el.style.removeProperty('--deal-delay');
+    }
+  }, 1150);
+}
+
+function runPhoneAnimations(prev: GameView | null, next: GameView, events: GameEvent[], before: PhoneRects): void {
+  if (!prev || !motionOkPhone()) return;
+  let i = 0;
+  for (i = 0; i < events.length; i++) {
+    const ev = events[i];
+    const pid = ev.playerId || '';
+    const isSelf = pid === next.selfId;
+
+    if (ev.type === 'start' || ev.type === 'nextRound' || ev.type === 'newGame') {
+      animatePhoneDeal();
+    } else if (ev.type === 'draw') {
+      pulsePilePhone('draw', 'is-pulled', 600, 0);
+      if (isSelf) {
+        const holdCard = tableStrip.querySelector('.table-hold .card') as HTMLElement | null;
+        const to = holdCard ? phoneRect(holdCard) : null;
+        if (holdCard && before.draw && to) {
+          animatePhoneCard(holdCard, before.draw, to, { duration: 620, arc: -38, rot: -6, flip: true });
+        }
+      } else {
+        const toHold = holdTargetRect();
+        if (before.draw && toHold) {
+          spawnPhoneGhost(null, before.draw, toHold, { duration: 540, arc: -30, rot: -5, spin: 8 });
+        }
+      }
+    } else if (ev.type === 'takeDiscard') {
+      pulsePilePhone('discard', 'is-pulled', 600, 0);
+      if (isSelf) {
+        const holdCard = tableStrip.querySelector('.table-hold .card') as HTMLElement | null;
+        const to = holdCard ? phoneRect(holdCard) : null;
+        if (holdCard && before.discard && to) {
+          animatePhoneCard(holdCard, before.discard, to, { duration: 620, arc: -42, rot: 5 });
+        }
+      } else {
+        const toHold = holdTargetRect();
+        if (before.discard && toHold) {
+          if (ev.card) spawnPhoneGhost(ev.card, before.discard, toHold, { faceUp: true, duration: 560, arc: -38, rot: 5, spin: 6 });
+          else spawnPhoneGhost(null, before.discard, toHold, { duration: 540, arc: -30, rot: 4, spin: -6 });
+        }
+      }
+    } else if (ev.type === 'swap') {
+      if (!isSelf) {
+        pulsePilePhone('discard', 'is-landed', 460, 180);
+        continue;
+      }
+      if (ev.cells && ev.cells.length > 0) {
+        const idx = ev.cells[0];
+        const cellEl = board.querySelector('.cell[data-cell="' + String(idx) + '"]') as HTMLElement | null;
+        const cellCard = cellEl ? (cellEl.querySelector('.card') as HTMLElement | null) : null;
+        const to = cellCard ? phoneRect(cellCard) : phoneRect(cellEl);
+        if (cellCard && before.hold && to) {
+          cellCard.classList.remove('is-swapping');
+          animatePhoneCard(cellCard, before.hold, to, { duration: 580, arc: -44, rot: -7, flip: true });
+          window.setTimeout(function () {
+            if (!cellCard.isConnected) return;
+            cellCard.classList.remove('is-swapping');
+            void cellCard.offsetWidth;
+            cellCard.classList.add('is-swapping');
+            window.setTimeout(function () { cellCard.classList.remove('is-swapping'); }, 520);
+          }, 540);
+        }
+        if (ev.replaced && before.cells[idx]) {
+          const toDiscard = discardTargetRect();
+          if (toDiscard) {
+            spawnPhoneGhost(ev.replaced, before.cells[idx] as RectBox, toDiscard, {
+              faceUp: true,
+              flip: true,
+              duration: 620,
+              arc: -48,
+              rot: -4,
+              spin: 12,
+              delay: 340,
+            });
+            pulsePilePhone('discard', 'is-landed', 460, 880);
+          }
+        }
+      }
+    } else if (ev.type === 'discardReveal') {
+      if (ev.card) {
+        const toDiscard = discardTargetRect();
+        const from = before.hold || before.discard;
+        if (from && toDiscard) {
+          spawnPhoneGhost(ev.card, from, toDiscard, {
+            faceUp: true,
+            flip: true,
+            duration: 600,
+            arc: -46,
+            rot: -6,
+            spin: 14,
+            delay: 20,
+          });
+          pulsePilePhone('discard', 'is-landed', 460, 560);
+        }
+      }
+    } else if (ev.type === 'hilo' && ev.cells && ev.cells.length > 0) {
+      if (!isSelf) {
+        pulsePilePhone('discard', 'is-landed', 460, 260);
+        continue;
+      }
+      const toDiscard = discardTargetRect();
+      if (toDiscard) {
+        let lastLand = 0;
+        let k = 0;
+        for (k = 0; k < ev.cells.length; k++) {
+          const idx2 = ev.cells[k];
+          const from = before.cells[idx2];
+          const card = ev.cards && ev.cards[k] ? ev.cards[k] : null;
+          const delay = 60 + k * 95;
+          if (from) {
+            spawnPhoneGhost(card, from, toDiscard, {
+              faceUp: !!card,
+              duration: 660,
+              arc: -56,
+              rot: k % 2 === 0 ? -6 : 6,
+              spin: k % 2 === 0 ? 16 : -16,
+              delay: delay,
+            });
+          }
+          lastLand = Math.max(lastLand, delay + 600);
+        }
+        pulsePilePhone('discard', 'is-landed', 460, lastLand);
+      }
+    }
+  }
+}
+
+function updatePileActionability(): void {
+  if (!view) return;
+  const self = selfPlayer(view);
+  const myTurn = !!(view.phase === 'playing' && self && self.isCurrent);
+  const noPending = myTurn && !view.pending;
+  const canDraw = noPending && !actionLock;
+  const myPendingDraw = !!(myTurn && view.pending && view.pending.playerId === self!.id && view.pending.source === 'draw');
+  const canTake = noPending && !!view.discardTop && !actionLock;
+  const canDiscard = !actionLock && (canTake || myPendingDraw);
+  const drawBtn = tableStrip.querySelector('[data-pile="draw"]') as HTMLButtonElement | null;
+  const discBtn = tableStrip.querySelector('[data-pile="discard"]') as HTMLButtonElement | null;
+  if (drawBtn) {
+    drawBtn.disabled = !canDraw;
+    if (canDraw) drawBtn.classList.add('is-actionable');
+    else drawBtn.classList.remove('is-actionable');
+  }
+  if (discBtn) {
+    discBtn.disabled = !canDiscard;
+    if (canDiscard) discBtn.classList.add('is-actionable');
+    else discBtn.classList.remove('is-actionable');
+  }
+}
+
+function onPileTap(pile: string): void {
+  if (!view || !joined || actionLock) return;
+  const self = selfPlayer(view);
+  if (!self || view.phase !== 'playing' || !self.isCurrent) return;
+  if (!view.pending) {
+    if (pile === 'draw') {
+      sendAction({ type: 'draw' });
+    } else if (pile === 'discard' && view.discardTop) {
+      sendAction({ type: 'takeDiscard' });
+    }
+    return;
+  }
+  if (view.pending.playerId !== self.id || view.pending.source !== 'draw') return;
+  if (pile !== 'discard') return;
+  const info = getInteraction();
+  if (info.kind === 'discardReveal') {
+    if (info.selected.length === 1) {
+      sendAction({ type: 'discardReveal', index: info.selected[0] });
+    } else {
+      showToast('Verdeckte Karte wählen');
+    }
+    return;
+  }
+  if (info.selected.length === 1) {
+    const idx = info.selected[0];
+    const cell = self.grid[idx];
+    if (cell && cell.state === 'hidden') {
+      sendAction({ type: 'discardReveal', index: idx });
+    } else {
+      showToast('Verdeckte Karte wählen');
+    }
+    return;
+  }
+  // Tap on the discard pile while holding a drawn card: switch to "discard & reveal".
+  drawMode = 'discardReveal';
+  selectedCells = [];
+  renderBoard();
+  renderDock();
+  renderTable();
 }
 
 function onCellTap(index: number): void {
@@ -805,46 +1303,75 @@ function renderTable(): void {
   const top = view.discardTop;
   const pending = view.pending;
   const pendingPlayer = pending ? viewPlayer(view, pending.playerId) : null;
+  const self = selfPlayer(view);
+  const myTurn = !!(view.phase === 'playing' && self && self.isCurrent);
+  const myPendingDraw = !!(myTurn && pending && pending.playerId === self!.id && pending.source === 'draw');
+  const canDraw = !!(myTurn && !pending && !actionLock);
+  const canTake = !!(canDraw && top);
+  const canDiscard = !actionLock && (canTake || myPendingDraw);
+
   let holdHtml = '';
   if (pending && pending.card) {
     const isMine = pending.playerId === view.selfId;
-    const label = isMine ? (pending.source === 'draw' ? 'Gezogen' : 'Ablage') : (pendingPlayer ? esc(pendingPlayer.name) : 'Karte');
+    const label = isMine ? (pending.source === 'draw' ? 'Gezogen' : 'Genommen') : (pendingPlayer ? esc(pendingPlayer.name) : 'Karte');
     holdHtml =
-      '<div class="table-card-slot">' + cardHtml(pending.card, true) + '</div>' +
+      '<div class="hold-visual"><div class="hold-card">' + cardHtml(pending.card, true) + '</div></div>' +
       '<div class="table-label">' + label + '</div>' +
       '<div class="table-value is-accent">' + esc(cardName(pending.card)) + '</div>';
   } else if (pending) {
     const who = pendingPlayer ? esc(pendingPlayer.name) : 'Jemand';
-    holdHtml = '<div class="hold-empty">' + iconSvg('eye') + '<span>' + who + ' zieht</span></div>';
+    const verb = pending.source === 'draw' ? 'zieht' : 'nimmt';
+    holdHtml =
+      '<div class="hold-visual"><div class="hold-empty">' + iconSvg('eye') + '<span>' + who + ' ' + verb + '</span></div></div>' +
+      '<div class="table-label">Mitte</div><div class="table-value">&nbsp;</div>';
   } else if (view.phase === 'reveal2') {
-    holdHtml = '<div class="hold-empty">' + iconSvg('eye') + '<span>Startkarten</span></div>';
+    holdHtml =
+      '<div class="hold-visual"><div class="hold-empty">' + iconSvg('eye') + '<span>Startkarten</span></div></div>' +
+      '<div class="table-label">Aufdecken</div><div class="table-value">&nbsp;</div>';
   } else if (view.phase === 'playing') {
-    const self = selfPlayer(view);
-    const cur = viewPlayer(view, view.currentPlayerId);
-    const txt = self && self.isCurrent ? 'Dein Zug' : (cur ? esc(cur.name) : 'Am Zug');
-    holdHtml = '<div class="hold-empty">' + iconSvg('info') + '<span>' + txt + '</span></div>';
+    let txt = 'Am Zug';
+    if (self && self.isCurrent) txt = 'Dein Zug';
+    else {
+      const cur = viewPlayer(view, view.currentPlayerId);
+      if (cur) txt = cur.name + ' am Zug';
+    }
+    holdHtml =
+      '<div class="hold-visual"><div class="hold-empty">' + iconSvg('info') + '<span>' + esc(txt) + '</span></div></div>' +
+      '<div class="table-label">Mitte</div><div class="table-value">&nbsp;</div>';
   } else if (view.phase === 'roundEnd') {
-    holdHtml = '<div class="hold-empty">' + iconSvg('crown') + '<span>Gewertet</span></div>';
+    holdHtml =
+      '<div class="hold-visual"><div class="hold-empty">' + iconSvg('crown') + '<span>Gewertet</span></div></div>' +
+      '<div class="table-label">Runde</div><div class="table-value">Wertung</div>';
   } else if (view.phase === 'gameOver') {
-    holdHtml = '<div class="hold-empty">' + iconSvg('crown') + '<span>Beendet</span></div>';
+    holdHtml =
+      '<div class="hold-visual"><div class="hold-empty">' + iconSvg('crown') + '<span>Beendet</span></div></div>' +
+      '<div class="table-label">Spiel</div><div class="table-value">Ende</div>';
   } else {
-    holdHtml = '<div class="hold-empty">' + iconSvg('info') + '<span>Bereit</span></div>';
+    holdHtml =
+      '<div class="hold-visual"><div class="hold-empty">' + iconSvg('info') + '<span>Bereit</span></div></div>' +
+      '<div class="table-label">Mitte</div><div class="table-value">&nbsp;</div>';
   }
 
+  const drawHint = canDraw ? 'Ziehen' : '';
+  const discardHint = myPendingDraw ? 'Ablegen' : (canTake ? 'Nehmen' : '');
+  const drawSub = String(view.drawCount) + (view.drawCount === 1 ? ' Karte' : ' Karten');
+  const discardSub = top ? cardName(top) : 'Leer';
+  const drawAria = 'Stapel, ' + drawSub + (canDraw ? ', Karte ziehen' : '');
+  const discardAria = 'Ablage, ' + discardSub + (discardHint ? ', ' + discardHint.toLowerCase() : '');
+  const under = '<span class="mini-under mini-under-2"></span><span class="mini-under mini-under-1"></span>';
+
   tableStrip.innerHTML =
-    '<div class="table-cell">' +
-    '<div class="table-card-slot"><div class="mini-stack"><span class="mini-under mini-under-2"></span><span class="mini-under mini-under-1"></span>' +
-    cardHtml(null, false) +
-    '<span class="mini-count">' + String(view.drawCount) + '</span></div></div>' +
-    '<div class="table-label">Stapel</div>' +
-    '<div class="table-value">' + String(view.drawCount) + '</div>' +
-    '</div>' +
-    '<div class="table-cell">' +
-    '<div class="table-card-slot">' + (top ? cardHtml(top, true) : '') + '</div>' +
-    '<div class="table-label">Ablage</div>' +
-    '<div class="table-value">' + (top ? esc(cardName(top)) : 'Leer') + '</div>' +
-    '</div>' +
-    '<div class="table-cell">' + holdHtml + '</div>';
+    '<button type="button" class="table-pile pile-draw' + (canDraw ? ' is-actionable' : '') + '" data-pile="draw"' + (canDraw ? '' : ' disabled') + ' aria-label="' + esc(drawAria) + '">' +
+    '<span class="pile-visual">' + under + cardHtml(null, false) + '<span class="mini-count">' + String(view.drawCount) + '</span></span>' +
+    '<span class="pile-caption"><span class="pile-label">Stapel</span>' + (drawHint ? '<span class="pile-hint">' + drawHint + '</span>' : '') + '</span>' +
+    '<span class="pile-sub">' + esc(drawSub) + '</span>' +
+    '</button>' +
+    '<div class="table-hold">' + holdHtml + '</div>' +
+    '<button type="button" class="table-pile pile-discard' + (canDiscard ? ' is-actionable' : '') + '" data-pile="discard"' + (canDiscard ? '' : ' disabled') + ' aria-label="' + esc(discardAria) + '">' +
+    '<span class="pile-visual">' + (top ? under + cardHtml(top, true) : '<span class="pile-empty">' + iconSvg('discard') + '</span>') + '</span>' +
+    '<span class="pile-caption"><span class="pile-label">Ablage</span>' + (discardHint ? '<span class="pile-hint">' + discardHint + '</span>' : '') + '</span>' +
+    '<span class="pile-sub">' + esc(discardSub) + '</span>' +
+    '</button>';
 }
 
 function renderBoard(): void {
@@ -903,24 +1430,44 @@ function renderBoard(): void {
         ref.timer = null;
       }
       ref.cardEl.classList.remove('is-swapping');
+      ref.cardEl.classList.remove('is-revealed');
       ref.cardEl.innerHTML = cardInnerHtml(card);
       ref.cardId = card.id;
       if (state === 'open') {
         ref.cardEl.classList.add('is-faceup');
-        void ref.cardEl.offsetWidth;
-        ref.cardEl.classList.add('is-swapping');
-        const el = ref.cardEl;
-        ref.timer = window.setTimeout(function () {
-          el.classList.remove('is-swapping');
-          ref.timer = null;
-        }, 340);
+        if (!roundDealPending) {
+          void ref.cardEl.offsetWidth;
+          ref.cardEl.classList.add('is-swapping');
+          const el = ref.cardEl;
+          ref.timer = window.setTimeout(function () {
+            el.classList.remove('is-swapping');
+            ref.timer = null;
+          }, 560);
+        }
       } else {
         ref.cardEl.classList.remove('is-faceup');
       }
       ref.state = state;
     } else if (ref.state !== state) {
-      if (state === 'open') ref.cardEl.classList.add('is-faceup');
-      else ref.cardEl.classList.remove('is-faceup');
+      if (state === 'open') {
+        const delay = nextFlipDelays[i] || 0;
+        ref.cardEl.style.setProperty('--flip-delay', String(delay) + 'ms');
+        ref.cardEl.style.setProperty('--reveal-delay', String(delay) + 'ms');
+        ref.cardEl.classList.add('is-faceup');
+        ref.cardEl.classList.remove('is-revealed');
+        void ref.cardEl.offsetWidth;
+        ref.cardEl.classList.add('is-revealed');
+        const el = ref.cardEl;
+        window.setTimeout(function () {
+          el.classList.remove('is-revealed');
+          el.style.removeProperty('--reveal-delay');
+          el.style.removeProperty('--flip-delay');
+        }, delay + 1050);
+      } else {
+        ref.cardEl.classList.remove('is-faceup');
+        ref.cardEl.style.removeProperty('--flip-delay');
+        ref.cardEl.style.removeProperty('--reveal-delay');
+      }
       ref.state = state;
     }
 
@@ -960,8 +1507,9 @@ function renderDock(): void {
       else if (selected.length === 2) text = 'Beide aufdecken';
       const canConfirm = selected.length === 2 && !locked;
       html =
-        '<div class="dock-head"><div class="dock-title">Startkarten</div><div class="dock-text">' + text + '</div></div>' +
-        '<div class="dock-progress" aria-hidden="true"><i class="' + (selected.length >= 1 ? 'is-on' : '') + '"></i><i class="' + (selected.length >= 2 ? 'is-on' : '') + '"></i></div>' +
+        '<div class="dock-row"><div class="dock-title">Startkarten</div>' +
+        '<div class="dock-progress" aria-hidden="true"><i class="' + (selected.length >= 1 ? 'is-on' : '') + '"></i><i class="' + (selected.length >= 2 ? 'is-on' : '') + '"></i></div></div>' +
+        '<div class="dock-text">' + text + '</div>' +
         '<div class="dock-actions"><button type="button" class="dock-btn is-primary is-full" data-dock="confirm"' + (canConfirm ? '' : ' disabled') + '>' + iconSvg('eye') + '<span>Aufdecken</span></button></div>';
     } else {
       let ready = 0;
@@ -969,7 +1517,9 @@ function renderDock(): void {
       for (i = 0; i < view.players.length; i++) {
         if (view.players[i].initialRevealed >= 2) ready += 1;
       }
-      html = '<div class="dock-head"><div class="dock-title">Startkarten offen</div><div class="dock-text">' + String(ready) + ' von ' + String(view.players.length) + ' bereit</div></div>';
+      html =
+        '<div class="dock-head"><div class="dock-title">Startkarten offen</div>' +
+        '<div class="dock-text">' + String(ready) + ' von ' + String(view.players.length) + ' bereit</div></div>';
     }
     dock.innerHTML = html;
     return;
@@ -991,13 +1541,9 @@ function renderDock(): void {
     }
 
     if (!view.pending) {
-      const top = view.discardTop;
       html =
-        '<div class="dock-head"><div class="dock-title">Dein Zug</div></div>' +
-        '<div class="dock-actions">' +
-        '<button type="button" class="dock-btn is-primary" data-dock="draw"' + (locked ? ' disabled' : '') + '>' + iconSvg('stack') + '<span class="btn-stack"><span class="btn-main">Nachziehen</span><span class="btn-sub">Verdeckt</span></span></button>' +
-        '<button type="button" class="dock-btn is-secondary" data-dock="takeDiscard"' + (locked || !top ? ' disabled' : '') + '>' + iconSvg('discard') + '<span class="btn-stack"><span class="btn-main">Ablage</span><span class="btn-sub">' + (top ? esc(cardName(top)) : 'Leer') + '</span></span></button>' +
-        '</div>';
+        '<div class="dock-head"><div class="dock-title">Dein Zug</div>' +
+        '<div class="dock-text">Tippe auf Stapel oder Ablage.</div></div>';
       dock.innerHTML = html;
       return;
     }
@@ -1023,10 +1569,9 @@ function renderDock(): void {
     const canConfirm = selected.length === 1 && !locked && (isSwap || hiddenAvailable);
     const confirmLabel = selected.length === 1 ? (isSwap ? 'Tauschen' : 'Ablegen & aufdecken') : (isSwap ? 'Feld wählen' : 'Verdeckte Karte wählen');
     html =
-      '<div class="dock-head"><div class="dock-title">Karte gezogen</div><div class="dock-text">' + esc(heldName) + '</div></div>' +
       '<div class="segmented" role="group" aria-label="Zugart">' +
       '<button type="button" data-dock="mode-swap" class="' + (isSwap ? 'is-active' : '') + '" aria-pressed="' + (isSwap ? 'true' : 'false') + '">Tauschen</button>' +
-      '<button type="button" data-dock="mode-discard" class="' + (!isSwap ? 'is-active' : '') + '" aria-pressed="' + (!isSwap ? 'true' : 'false') + '">Ablegen &amp; aufdecken</button>' +
+      '<button type="button" data-dock="mode-discard" class="' + (!isSwap ? 'is-active' : '') + '" aria-pressed="' + (!isSwap ? 'true' : 'false') + '">Ablegen</button>' +
       '</div>' +
       '<div class="dock-actions"><button type="button" class="dock-btn is-primary is-full" data-dock="confirm"' + (canConfirm ? '' : ' disabled') + '>' + iconSvg(isSwap ? 'swap' : 'eye') + '<span>' + confirmLabel + '</span></button></div>';
     dock.innerHTML = html;
@@ -1289,12 +1834,28 @@ function renderAll(): void {
     const key = view.phase + ':' + String(view.roundNumber);
     if (key !== sheetKeySeen) {
       sheetKeySeen = key;
-      sheetMode = view.phase === 'gameOver' ? 'gameover' : 'round';
+      const target: SheetMode = view.phase === 'gameOver' ? 'gameover' : 'round';
+      clearSheetTimer();
+      if (motionOkPhone() && !skipSheetDelayOnce) {
+        // Let the final card animations finish before the sheet covers the table.
+        sheetMode = 'hidden';
+        sheetTimer = window.setTimeout(function () {
+          sheetTimer = null;
+          if (!joined || !view || sheetKeySeen !== key) return;
+          if (view.phase !== 'roundEnd' && view.phase !== 'gameOver') return;
+          sheetMode = target;
+          renderSheet();
+        }, 1050);
+      } else {
+        sheetMode = target;
+      }
     }
   } else {
+    clearSheetTimer();
     sheetKeySeen = '';
     sheetMode = 'hidden';
   }
+  skipSheetDelayOnce = false;
   renderSheet();
   renderConn();
   renderReconnect();
@@ -1312,6 +1873,7 @@ function handleDockAction(action: string | null): void {
       selectedCells = [];
       renderBoard();
       renderDock();
+      renderTable();
     }
     return;
   }
@@ -1321,23 +1883,17 @@ function handleDockAction(action: string | null): void {
       selectedCells = [];
       renderBoard();
       renderDock();
+      renderTable();
     }
     return;
   }
   if (action === 'show-result') {
+    clearSheetTimer();
     sheetMode = view.phase === 'gameOver' ? 'gameover' : 'round';
     renderSheet();
     return;
   }
   if (actionLock) return;
-  if (action === 'draw') {
-    sendAction({ type: 'draw' });
-    return;
-  }
-  if (action === 'takeDiscard') {
-    sendAction({ type: 'takeDiscard' });
-    return;
-  }
   if (action === 'confirm') {
     const info = getInteraction();
     if (info.kind === 'reveal2') {
@@ -1363,6 +1919,21 @@ function init(): void {
     cardHtml({ id: 'fan-blue', color: 'blue', value: 3 }, true);
 
   buildBoard();
+  updateFsButtons();
+  joinFsBtn.addEventListener('click', function () {
+    togglePhoneFullscreen();
+  });
+  gameFsBtn.addEventListener('click', function () {
+    togglePhoneFullscreen();
+  });
+  document.addEventListener('fullscreenchange', updateFsButtons);
+  document.addEventListener('webkitfullscreenchange', updateFsButtons);
+
+  tableStrip.addEventListener('click', function (ev) {
+    const target = (ev.target as Element).closest('[data-pile]') as HTMLButtonElement | null;
+    if (!target || target.disabled) return;
+    onPileTap(target.getAttribute('data-pile') || '');
+  });
 
   session = loadSession();
   const urlRoom = parseRoomFromQuery(window.location.search);
@@ -1483,6 +2054,8 @@ function init(): void {
     isLocked: function () { return actionLock; },
     getJoinAttempts: function () { return joinAttempt; },
     getLastJoinAttempts: function () { return lastJoinAttempts; },
+    isFullscreen: function () { return isPhoneFullscreen(); },
+    isFullscreenSupported: function () { return fullscreenSupported(); },
   };
 }
 

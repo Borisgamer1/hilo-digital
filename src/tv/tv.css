@@ -143,6 +143,23 @@ button:disabled {
   overflow: hidden;
 }
 
+/* Large tone-on-tone logo pressed into the felt (no extra table space). */
+.felt-logo {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 1280px;
+  height: 412px;
+  margin: -196px 0 0 -640px;
+  z-index: 1;
+  pointer-events: none;
+}
+.felt-logo-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
 /* Top bar */
 .topbar {
   position: relative;
@@ -554,7 +571,7 @@ button:disabled {
   pointer-events: none;
 }
 .seat.is-hilo::after {
-  animation: hiloRing 0.8s ease-out;
+  animation: hiloRing 1.35s ease-out;
 }
 .seat-head {
   display: flex;
@@ -682,130 +699,148 @@ button:disabled {
 .card.is-cleared {
   display: none;
 }
+/* TV cards move slower and heavier than phone cards. */
+.cell .card-inner,
+.pile-stack .card-inner,
+.pool-center .card-inner {
+  transition-duration: 0.84s;
+  -webkit-transition-duration: 0.84s;
+}
+.cell .card.is-revealed,
+.pool-center .card.is-revealed {
+  animation-duration: 1.08s;
+}
+.cell .card.is-swapping,
+.pool-center .card.is-swapping {
+  animation-duration: 0.58s;
+}
 .card.is-dealing {
-  animation: dealIn 0.42s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  animation: dealIn 0.68s cubic-bezier(0.2, 0.8, 0.2, 1) both;
 }
 .card.is-placed {
-  animation: cardPlace 0.4s cubic-bezier(0.2, 0.8, 0.2, 1);
+  animation: cardPlace 0.72s cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 .pile.is-bumped .pile-top {
-  animation: pileBump 0.36s cubic-bezier(0.2, 0.8, 0.2, 1);
+  animation: pileBump 0.56s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.pile.is-pulled .pile-top {
+  animation: pilePull 0.88s cubic-bezier(0.2, 0.8, 0.2, 1) var(--pile-delay, 0ms);
+}
+.pile.is-landed .pile-top {
+  animation: pileLand 0.6s cubic-bezier(0.2, 0.8, 0.2, 1) var(--pile-delay, 0ms);
 }
 
-/* Centre pool */
+/* Centre pool: draw pile and discard pile are large, readable table pieces. */
 .pool {
   position: absolute;
   left: 50%;
   top: 50%;
-  width: 420px;
-  height: 132px;
-  margin: -66px 0 0 -210px;
+  width: 620px;
+  height: 236px;
+  margin: -118px 0 0 -310px;
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
   z-index: 3;
 }
 .pile {
-  width: 100px;
+  width: 160px;
   display: flex;
   flex-direction: column;
   align-items: center;
 }
 .pile-stack {
   position: relative;
-  width: 70px;
-  height: 107.8px;
-  margin-bottom: 6px;
+  width: 126px;
+  height: 195px;
+  margin-bottom: 4px;
 }
 .pile-stack .card {
   position: absolute;
   top: 0;
   left: 0;
-  font-size: 7px;
+  font-size: 12.6px;
 }
 .pile-stack .pile-under {
   position: absolute;
-  width: 70px;
-  height: 107.8px;
-  border-radius: 5.6px;
+  width: 126px;
+  height: 194px;
+  border-radius: 9.6px;
   box-sizing: border-box;
 }
 .pile-draw .pile-under-1 {
-  top: 4px;
-  left: 3px;
+  top: 6px;
+  left: 5px;
   background-color: #17151a;
-  border: 2px solid #d9d3c5;
+  border: 3px solid #d9d3c5;
   transform: rotate(2.5deg);
   -webkit-transform: rotate(2.5deg);
-  box-shadow: 0 5px 8px rgba(0, 0, 0, 0.26);
+  box-shadow: 0 8px 13px rgba(0, 0, 0, 0.28);
 }
 .pile-draw .pile-under-2 {
-  top: 3px;
-  left: -3px;
+  top: 5px;
+  left: -5px;
   background-color: #17151a;
-  border: 2px solid #c8c1b2;
+  border: 3px solid #c8c1b2;
   transform: rotate(-3deg);
   -webkit-transform: rotate(-3deg);
-  box-shadow: 0 5px 8px rgba(0, 0, 0, 0.22);
+  box-shadow: 0 8px 13px rgba(0, 0, 0, 0.24);
 }
 .pile-discard .pile-under-1 {
-  top: 3px;
-  left: 3px;
+  top: 5px;
+  left: 5px;
   background-color: #e6e1d5;
   border: 1px solid rgba(70, 50, 30, 0.3);
   transform: rotate(4deg);
   -webkit-transform: rotate(4deg);
-  box-shadow: 0 4px 8px rgba(0, 0, 0, 0.24);
+  box-shadow: 0 7px 13px rgba(0, 0, 0, 0.26);
 }
 .pile-discard .pile-under-2 {
-  top: 2px;
-  left: -3px;
+  top: 4px;
+  left: -5px;
   background-color: #f0ece2;
   border: 1px solid rgba(70, 50, 30, 0.26);
   transform: rotate(-4deg);
   -webkit-transform: rotate(-4deg);
-  box-shadow: 0 4px 8px rgba(0, 0, 0, 0.2);
+  box-shadow: 0 7px 13px rgba(0, 0, 0, 0.22);
 }
 .pile-top {
   z-index: 2;
 }
 .pile-label {
-  font-size: 14px;
+  font-size: 16px;
   font-weight: 500;
-  line-height: 1.2;
-  color: rgba(243, 236, 223, 0.72);
+  line-height: 1.15;
+  color: rgba(243, 236, 223, 0.76);
 }
 .pile-count {
   margin-top: 1px;
-  font-size: 13px;
-  line-height: 1.2;
-  color: rgba(243, 236, 223, 0.5);
+  font-size: 14px;
+  line-height: 1.15;
+  color: rgba(243, 236, 223, 0.55);
   font-variant-numeric: tabular-nums;
 }
 .pool-center {
-  width: 190px;
-  height: 132px;
+  width: 236px;
+  height: 195px;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
 }
-.pool-center .brand-logo {
-  width: 132px;
-}
 .pool-idle-label {
-  margin-top: 4px;
-  font-size: 13px;
+  font-size: 15px;
   font-weight: 500;
-  color: rgba(243, 236, 223, 0.62);
+  letter-spacing: 0.04em;
+  color: rgba(243, 236, 223, 0.55);
 }
 .pool-center.is-pending .card {
-  font-size: 6.2px;
-  margin-bottom: 6px;
+  font-size: 8.8px;
+  margin-bottom: 8px;
 }
 .pool-center-text {
-  max-width: 190px;
-  font-size: 14px;
+  max-width: 230px;
+  font-size: 15px;
   font-weight: 500;
   line-height: 1.25;
   color: #f2d89f;
@@ -1365,6 +1400,17 @@ button:disabled {
   45% { transform: translateY(-5px); -webkit-transform: translateY(-5px); }
   100% { transform: translateY(0); -webkit-transform: translateY(0); }
 }
+@keyframes pilePull {
+  0% { transform: translate(0, 0) rotate(0deg) scale(1); -webkit-transform: translate(0, 0) rotate(0deg) scale(1); }
+  30% { transform: translate(0, -16px) rotate(-2.4deg) scale(1.035); -webkit-transform: translate(0, -16px) rotate(-2.4deg) scale(1.035); }
+  62% { transform: translate(0, -6px) rotate(-0.8deg) scale(1.01); -webkit-transform: translate(0, -6px) rotate(-0.8deg) scale(1.01); }
+  100% { transform: translate(0, 0) rotate(0deg) scale(1); -webkit-transform: translate(0, 0) rotate(0deg) scale(1); }
+}
+@keyframes pileLand {
+  0% { transform: translate(0, -18px) rotate(-1.6deg) scale(1.06); -webkit-transform: translate(0, -18px) rotate(-1.6deg) scale(1.06); }
+  55% { transform: translate(0, 2px) rotate(0.3deg) scale(0.992); -webkit-transform: translate(0, 2px) rotate(0.3deg) scale(0.992); }
+  100% { transform: translate(0, 0) rotate(0deg) scale(1); -webkit-transform: translate(0, 0) rotate(0deg) scale(1); }
+}
 @keyframes hiloRing {
   0% { opacity: 0; transform: scale(0.985); -webkit-transform: scale(0.985); }
   25% { opacity: 1; transform: scale(1); -webkit-transform: scale(1); }
@@ -1402,6 +1448,8 @@ button:disabled {
   .card.is-swapping,
   .card.is-revealed,
   .pile.is-bumped .pile-top,
+  .pile.is-pulled .pile-top,
+  .pile.is-landed .pile-top,
   .seat.is-hilo::after,
   .seat-total.is-bumped {
     animation: none;

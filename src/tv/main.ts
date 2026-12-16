@@ -23,6 +23,7 @@ import {
   cardHtml,
   cardInnerHtml,
   ensureCardSprite,
+  feltLogoHtml,
   iconSvg,
 } from '../shared/cardMarkup';
 import { HostHandle, HostStatus, createHost } from './host';
@@ -109,6 +110,7 @@ const startBtn = byId('startBtn') as HTMLButtonElement;
 const startBtnLabel = byId('startBtnLabel');
 const startBtnIcon = byId('startBtnIcon');
 const gameScreen = byId('gameScreen');
+const feltLogo = byId('feltLogo');
 const seatsLayer = byId('seatsLayer');
 const drawPile = byId('drawPile');
 const drawStack = byId('drawStack');
@@ -146,6 +148,7 @@ let tablePlayerKey = '';
 let currentResultKey = '';
 let resultDismissedKey = '';
 let resultShowTimer: any = null;
+let resultRevealDelay = 950;
 let joinOverlayOpen = false;
 
 let rosterSig = '';
@@ -183,6 +186,7 @@ interface PoolRefs {
   discardTopId: string | null;
   discardCount: number;
   centerKey: string;
+  pendingCardRect: RectBox | null;
 }
 let poolRefs: PoolRefs | null = null;
 
@@ -199,7 +203,7 @@ interface SeatDims {
 }
 
 // Positions are relative to the 1876 x 916 game area inside the felt.
-// The pool sits at its centre (x 728..1148, y 392..524).
+// The large pool sits at its centre (x 628..1248, y 340..576).
 function getLayout(n: number): LayoutDef {
   if (n <= 2) {
     return {
@@ -211,10 +215,10 @@ function getLayout(n: number): LayoutDef {
   }
   if (n === 3) {
     return {
-      fs: 6.8,
-      header: 42,
-      pad: 10,
-      positions: [{ x: 470, y: 6 }, { x: 1160, y: 6 }, { x: 815, y: 524 }],
+      fs: 5.8,
+      header: 36,
+      pad: 8,
+      positions: [{ x: 220, y: 10 }, { x: 1447, y: 10 }, { x: 833, y: 577 }],
     };
   }
   if (n === 4) {
@@ -230,22 +234,22 @@ function getLayout(n: number): LayoutDef {
   }
   if (n === 5) {
     return {
-      fs: 6.2,
+      fs: 5.8,
       header: 36,
       pad: 8,
       positions: [
-        { x: 240, y: 10 }, { x: 829, y: 10 }, { x: 1418, y: 10 },
-        { x: 660, y: 554 }, { x: 998, y: 554 },
+        { x: 190, y: 0 }, { x: 833, y: 0 }, { x: 1477, y: 0 },
+        { x: 717, y: 577 }, { x: 949, y: 577 },
       ],
     };
   }
   return {
-    fs: 6,
+    fs: 5.8,
     header: 36,
     pad: 8,
     positions: [
-      { x: 250, y: 10 }, { x: 832, y: 10 }, { x: 1414, y: 10 },
-      { x: 250, y: 563 }, { x: 832, y: 563 }, { x: 1414, y: 563 },
+      { x: 190, y: 0 }, { x: 833, y: 0 }, { x: 1477, y: 0 },
+      { x: 190, y: 577 }, { x: 833, y: 577 }, { x: 1477, y: 577 },
     ],
   };
 }
@@ -673,7 +677,7 @@ function rebuildTable(v: GameView, animateDeal: boolean): void {
     for (k = 0; k < cards.length; k++) {
       const cardEl = cards[k] as HTMLElement;
       cardEl.classList.add('is-dealing');
-      cardEl.style.animationDelay = String(Math.min(k * 12, 420)) + 'ms';
+      cardEl.style.animationDelay = String(Math.min(k * 16, 720)) + 'ms';
     }
     setTimeout(function () {
       let j = 0;
@@ -682,7 +686,7 @@ function rebuildTable(v: GameView, animateDeal: boolean): void {
         cardEl.classList.remove('is-dealing');
         cardEl.style.animationDelay = '';
       }
-    }, 1100);
+    }, 2300);
   }
 }
 
@@ -706,11 +710,51 @@ function rebuildPool(v: GameView): void {
     discardTopId: null,
     discardCount: v.discardCount,
     centerKey: '',
+    pendingCardRect: null,
   };
   syncPool(v, true);
 }
 
-function syncCell(ref: CellRefs, cell: CellView | undefined, initial: boolean): void {
+interface CellTiming {
+  flip?: number;
+  swap?: number;
+}
+
+type TimingMap = { [playerId: string]: { [cell: number]: CellTiming } };
+
+/** Derives slow, card-like reveal and swap beats from the incoming events. */
+function buildCellTimings(events: GameEvent[]): TimingMap {
+  const map: TimingMap = {};
+  let revealOffset = 0;
+  let i = 0;
+  for (i = 0; i < events.length; i++) {
+    const ev = events[i];
+    const pid = ev.playerId || '';
+    if (ev.type === 'initialReveal' && ev.cells && ev.cells.length > 0) {
+      if (!map[pid]) map[pid] = {};
+      let k = 0;
+      for (k = 0; k < ev.cells.length; k++) {
+        const idx = ev.cells[k];
+        if (!map[pid][idx]) map[pid][idx] = {};
+        map[pid][idx].flip = 280 + revealOffset + k * 500;
+      }
+      revealOffset += ev.cells.length * 500;
+    } else if (ev.type === 'discardReveal' && ev.cells && ev.cells.length > 0) {
+      if (!map[pid]) map[pid] = {};
+      const idx2 = ev.cells[0];
+      if (!map[pid][idx2]) map[pid][idx2] = {};
+      map[pid][idx2].flip = 700;
+    } else if (ev.type === 'swap' && ev.cells && ev.cells.length > 0) {
+      if (!map[pid]) map[pid] = {};
+      const idx3 = ev.cells[0];
+      if (!map[pid][idx3]) map[pid][idx3] = {};
+      map[pid][idx3].swap = 700;
+    }
+  }
+  return map;
+}
+
+function syncCell(ref: CellRefs, cell: CellView | undefined, initial: boolean, timing?: CellTiming): void {
   const state = cell && cell.state ? cell.state : 'empty';
   if (state === 'empty') {
     if (ref.state !== 'empty') {
@@ -719,7 +763,7 @@ function syncCell(ref: CellRefs, cell: CellView | undefined, initial: boolean): 
       if (fading) {
         setTimeout(function () {
           if (ref.cardEl === fading && ref.state === 'empty') fading.classList.add('is-cleared');
-        }, 540);
+        }, 560);
       }
     } else if (initial) {
       ref.root.classList.add('is-empty');
@@ -748,36 +792,58 @@ function syncCell(ref: CellRefs, cell: CellView | undefined, initial: boolean): 
 
   if (state === 'open' && cardObj) {
     if (ref.state === 'hidden') {
-      // Reveal in place: swap in the front face and let the 3D flip run.
+      // Reveal in place: swap in the front face and let the slow 3D flip run.
+      const flipDelay = timing && timing.flip ? timing.flip : 0;
       cardEl.innerHTML = cardInnerHtml(cardObj);
+      cardEl.style.setProperty('--flip-delay', String(flipDelay) + 'ms');
+      cardEl.style.setProperty('--reveal-delay', String(flipDelay) + 'ms');
       forceReflow(cardEl);
       cardEl.classList.add('is-faceup');
       if (!initial) {
         cardEl.classList.remove('is-revealed');
         forceReflow(cardEl);
         cardEl.classList.add('is-revealed');
-        setTimeout(function () { cardEl.classList.remove('is-revealed'); }, 640);
+        (function (el: HTMLElement) {
+          setTimeout(function () {
+            el.classList.remove('is-revealed');
+            el.style.removeProperty('--reveal-delay');
+            el.style.removeProperty('--flip-delay');
+          }, flipDelay + 1300);
+        })(cardEl);
+      } else {
+        cardEl.style.removeProperty('--flip-delay');
+        cardEl.style.removeProperty('--reveal-delay');
       }
     } else if (cardId !== ref.cardId) {
       // A different card landed on this cell (swap).
       cardEl.innerHTML = cardInnerHtml(cardObj);
       cardEl.classList.add('is-faceup');
       if (!initial) {
+        const swapDelay = timing && timing.swap ? timing.swap : 0;
+        cardEl.style.setProperty('--swap-delay', String(swapDelay) + 'ms');
         cardEl.classList.remove('is-swapping');
         forceReflow(cardEl);
         cardEl.classList.add('is-swapping');
-        setTimeout(function () { cardEl.classList.remove('is-swapping'); }, 420);
+        (function (el: HTMLElement) {
+          setTimeout(function () {
+            el.classList.remove('is-swapping');
+            el.style.removeProperty('--swap-delay');
+          }, swapDelay + 620);
+        })(cardEl);
       }
     }
   } else if (state === 'hidden' && ref.state !== 'hidden') {
     cardEl.innerHTML = cardInnerHtml(null);
     cardEl.classList.remove('is-faceup');
+    cardEl.style.removeProperty('--flip-delay');
+    cardEl.style.removeProperty('--reveal-delay');
+    cardEl.style.removeProperty('--swap-delay');
   }
   ref.state = state;
   ref.cardId = cardId;
 }
 
-function syncSeat(p: PlayerView, refs: SeatRefs, v: GameView, initial: boolean): void {
+function syncSeat(p: PlayerView, refs: SeatRefs, v: GameView, initial: boolean, timings?: { [cell: number]: CellTiming }): void {
   if (refs.nameEl.textContent !== p.name) refs.nameEl.textContent = p.name;
 
   const active =
@@ -823,12 +889,19 @@ function syncSeat(p: PlayerView, refs: SeatRefs, v: GameView, initial: boolean):
 
   let i = 0;
   for (i = 0; i < 9; i++) {
-    syncCell(refs.cells[i], p.grid[i], initial);
+    syncCell(refs.cells[i], p.grid[i], initial, timings ? timings[i] : undefined);
   }
 }
 
 function syncPool(v: GameView, initial: boolean): void {
   if (!poolRefs) return;
+
+  const prevCenterKey = poolRefs.centerKey;
+  let oldPendingRect: RectBox | null = null;
+  if (prevCenterKey.indexOf('pending|') === 0) {
+    const oldCardEl = poolCenter.querySelector('.card') as HTMLElement | null;
+    oldPendingRect = oldCardEl ? rectInGame(oldCardEl) : null;
+  }
 
   if (poolRefs.drawCount !== v.drawCount || initial) {
     drawCountEl.textContent = String(v.drawCount);
@@ -836,7 +909,7 @@ function syncPool(v: GameView, initial: boolean): void {
       drawPile.classList.remove('is-bumped');
       forceReflow(drawPile);
       drawPile.classList.add('is-bumped');
-      setTimeout(function () { drawPile.classList.remove('is-bumped'); }, 420);
+      setTimeout(function () { drawPile.classList.remove('is-bumped'); }, 640);
     }
     poolRefs.drawCount = v.drawCount;
   }
@@ -859,7 +932,7 @@ function syncPool(v: GameView, initial: boolean): void {
         el.classList.remove('is-placed');
         forceReflow(el);
         el.classList.add('is-placed');
-        setTimeout(function () { el.classList.remove('is-placed'); }, 440);
+        setTimeout(function () { el.classList.remove('is-placed'); }, 820);
       }
     } else {
       el.innerHTML = '';
@@ -883,24 +956,34 @@ function syncPool(v: GameView, initial: boolean): void {
     else if (v.phase === 'roundEnd') label = 'Gewertet';
     else if (v.phase === 'gameOver') label = 'Beendet';
     centerKey = 'idle|' + v.phase + '|' + (v.currentPlayerId || '') + '|' + label;
-    centerHtml =
-      brandMarkHtml() +
-      (label ? '<div class="pool-idle-label">' + esc(label) + '</div>' : '');
+    centerHtml = label ? '<div class="pool-idle-label">' + esc(label) + '</div>' : '';
   }
-  if (centerKey !== poolRefs.centerKey) {
+  if (centerKey !== prevCenterKey) {
     poolRefs.centerKey = centerKey;
     if (pending) poolCenter.classList.add('is-pending');
     else poolCenter.classList.remove('is-pending');
     poolCenter.innerHTML = centerHtml;
-    if (pending && !initial) {
+    if (pending) {
       const cardEl = poolCenter.querySelector('.card') as HTMLElement | null;
       const from = rectInGame(pending.source === 'discard' ? poolRefs.discardTop : poolRefs.drawTop);
       const to = cardEl ? rectInGame(cardEl) : null;
+      poolRefs.pendingCardRect = to || oldPendingRect;
       if (cardEl && from && to) {
-        animateFlight(cardEl, from, to, { duration: 400, arc: -44, rot: pending.source === 'discard' ? 5 : -4 });
+        animateFlight(cardEl, from, to, { duration: 780, arc: -84, rot: pending.source === 'discard' ? 6 : -8 });
       }
+      if (!initial) pulsePile(pending.source === 'discard' ? discardPile : drawPile, 'is-pulled', 860, 0);
+    } else {
+      poolRefs.pendingCardRect = oldPendingRect || poolRefs.pendingCardRect;
     }
   }
+}
+
+function hasHiloEvent(events: GameEvent[]): boolean {
+  let i = 0;
+  for (i = 0; i < events.length; i++) {
+    if (events[i].type === 'hilo') return true;
+  }
+  return false;
 }
 
 function hasRoundStartEvent(events: GameEvent[]): boolean {
@@ -921,12 +1004,13 @@ function ensureTable(v: GameView, newEvents: GameEvent[]): void {
   }
 }
 
-function syncTable(v: GameView): void {
+function syncTable(v: GameView, newEvents: GameEvent[]): void {
+  const timings = buildCellTimings(newEvents);
   let i = 0;
   for (i = 0; i < v.players.length; i++) {
     const p = v.players[i];
     const refs = seatEls[p.id];
-    if (refs) syncSeat(p, refs, v, false);
+    if (refs) syncSeat(p, refs, v, false, timings[p.id]);
   }
   syncPool(v, false);
 }
@@ -959,29 +1043,32 @@ function animateFlight(el: HTMLElement, from: RectBox, to: RectBox, opts: { dura
   if (!motionOk() || !el || !(el as any).animate) return;
   const dx = from.x + from.w / 2 - (to.x + to.w / 2);
   const dy = from.y + from.h / 2 - (to.y + to.h / 2);
-  const arc = opts.arc !== undefined ? opts.arc : -60;
+  const arc = opts.arc !== undefined ? opts.arc : -70;
   const rot = opts.rot || 0;
+  const startScale = Math.max(0.35, Math.min(2.1, from.w / Math.max(to.w, 1)));
+  const midScale = startScale + (1 - startScale) * 0.55 + 0.045;
   const kf = [
-    { transform: 'translate(' + dx + 'px,' + dy + 'px) rotate(' + rot + 'deg) scale(0.86)', opacity: 0.75 },
-    { transform: 'translate(' + (dx * 0.45) + 'px,' + (dy * 0.45 + arc) + 'px) rotate(' + (rot * 0.4) + 'deg) scale(1.03)', opacity: 1, offset: 0.55 },
+    { transform: 'translate(' + dx + 'px,' + dy + 'px) rotate(' + rot + 'deg) scale(' + startScale.toFixed(3) + ')', opacity: 0.86 },
+    { transform: 'translate(' + (dx * 0.46) + 'px,' + (dy * 0.46 + arc) + 'px) rotate(' + (rot * 0.42) + 'deg) scale(' + midScale.toFixed(3) + ')', opacity: 1, offset: 0.52 },
     { transform: 'translate(0px,0px) rotate(0deg) scale(1)', opacity: 1 },
   ];
   (el as any).animate(kf, {
-    duration: opts.duration || 460,
+    duration: opts.duration || 700,
     delay: opts.delay || 0,
     easing: EASE,
     fill: 'none',
   });
 }
 
-function spawnGhost(card: Card | null, from: RectBox, to: RectBox, opts: { delay?: number; duration?: number; rot?: number; spin?: number; faceUp?: boolean; arc?: number }): void {
+function spawnGhost(card: Card | null, from: RectBox, to: RectBox, opts: { delay?: number; duration?: number; rot?: number; spin?: number; faceUp?: boolean; flip?: boolean; arc?: number }): void {
   if (!motionOk() || !from || !to) return;
   const wrap = document.createElement('div');
   wrap.className = 'fx-card';
   wrap.style.width = String(to.w) + 'px';
   wrap.style.height = String(to.h) + 'px';
   wrap.style.fontSize = String(to.w / 10) + 'px';
-  wrap.innerHTML = '<div class="card' + (opts.faceUp && card ? ' is-faceup' : '') + '">' + cardInnerHtml(card) + '</div>';
+  const flip = !!(opts.flip && card);
+  wrap.innerHTML = '<div class="card' + (opts.faceUp && card && !flip ? ' is-faceup' : '') + '">' + cardInnerHtml(card) + '</div>';
   fxLayer.appendChild(wrap);
 
   const startX = from.x + (from.w - to.w) / 2;
@@ -989,11 +1076,13 @@ function spawnGhost(card: Card | null, from: RectBox, to: RectBox, opts: { delay
   const endX = to.x;
   const endY = to.y;
   const midX = startX + (endX - startX) * 0.5;
-  const midY = startY + (endY - startY) * 0.5 + (opts.arc !== undefined ? opts.arc : -70);
+  const midY = startY + (endY - startY) * 0.5 + (opts.arc !== undefined ? opts.arc : -86);
   const rot = opts.rot || 0;
   const spin = opts.spin || 0;
   const delay = opts.delay || 0;
-  const duration = opts.duration || 500;
+  const duration = opts.duration || 760;
+  const startScale = Math.max(0.35, Math.min(2.2, from.w / Math.max(to.w, 1)));
+  const midScale = startScale + (1 - startScale) * 0.55 + 0.04;
 
   const remove = function (): void {
     if (wrap.parentNode) wrap.parentNode.removeChild(wrap);
@@ -1003,13 +1092,44 @@ function spawnGhost(card: Card | null, from: RectBox, to: RectBox, opts: { delay
     return;
   }
   const kf = [
-    { transform: 'translate(' + startX + 'px,' + startY + 'px) rotate(' + rot + 'deg) scale(0.92)', opacity: 0.9 },
-    { transform: 'translate(' + midX + 'px,' + midY + 'px) rotate(' + (rot + spin * 0.45) + 'deg) scale(1.04)', opacity: 1, offset: 0.5 },
+    { transform: 'translate(' + startX + 'px,' + startY + 'px) rotate(' + rot + 'deg) scale(' + startScale.toFixed(3) + ')', opacity: 0.88 },
+    { transform: 'translate(' + midX + 'px,' + midY + 'px) rotate(' + (rot + spin * 0.45) + 'deg) scale(' + midScale.toFixed(3) + ')', opacity: 1, offset: 0.52 },
     { transform: 'translate(' + endX + 'px,' + endY + 'px) rotate(' + (rot + spin) + 'deg) scale(1)', opacity: 1 },
   ];
+  if (flip) {
+    const inner = wrap.querySelector('.card-inner') as HTMLElement | null;
+    const cardEl = wrap.querySelector('.card') as HTMLElement | null;
+    if (inner && (inner as any).animate) {
+      (inner as any).animate(
+        [{ transform: 'rotateY(0deg)' }, { transform: 'rotateY(180deg)' }],
+        {
+          duration: Math.round(duration * 0.62),
+          delay: delay + Math.round(duration * 0.12),
+          easing: EASE,
+          fill: 'both',
+        }
+      );
+    } else if (cardEl) {
+      cardEl.classList.add('is-faceup');
+    }
+  }
   const anim = (wrap as any).animate(kf, { duration: duration, delay: delay, easing: EASE, fill: 'both' });
   if (anim && anim.finished && anim.finished.then) anim.finished.then(remove, remove);
-  else setTimeout(remove, delay + duration + 80);
+  else setTimeout(remove, delay + duration + 100);
+}
+
+function pulsePile(pileEl: HTMLElement, cls: string, ms: number, delayMs?: number): void {
+  if (!motionOk() || !pileEl) return;
+  const delay = delayMs || 0;
+  pileEl.classList.remove(cls);
+  if (delay > 0) pileEl.style.setProperty('--pile-delay', String(delay) + 'ms');
+  else pileEl.style.removeProperty('--pile-delay');
+  forceReflow(pileEl);
+  pileEl.classList.add(cls);
+  setTimeout(function () {
+    pileEl.classList.remove(cls);
+    pileEl.style.removeProperty('--pile-delay');
+  }, ms + delay + 90);
 }
 
 function runActionAnimations(events: GameEvent[]): void {
@@ -1024,15 +1144,16 @@ function runActionAnimations(events: GameEvent[]): void {
     if (ev.type === 'swap' && ev.cells && ev.cells.length > 0) {
       const cellRef = refs.cells[ev.cells[0]];
       const cardEl = cellRef ? cellRef.cardEl : null;
-      const from = rectInGame(poolCenter);
+      const from = poolRefs && poolRefs.pendingCardRect ? poolRefs.pendingCardRect : rectInGame(poolCenter);
       const to = cardEl ? rectInGame(cardEl) : null;
       if (cardEl && from && to) {
-        animateFlight(cardEl, from, to, { duration: 460, arc: -64, rot: -7 });
+        cardEl.classList.remove('is-swapping');
+        animateFlight(cardEl, from, to, { duration: 740, arc: -88, rot: -9 });
         const inner = cardEl.querySelector('.card-inner') as HTMLElement | null;
         if (inner && (inner as any).animate) {
           (inner as any).animate(
-            [{ transform: 'rotateY(0deg)' }, { transform: 'rotateY(180deg)' }],
-            { duration: 440, easing: EASE, fill: 'none' }
+            [{ transform: 'rotateY(0deg)' }, { transform: 'rotateY(218deg)', offset: 0.72 }, { transform: 'rotateY(180deg)' }],
+            { duration: 720, easing: EASE, fill: 'none' }
           );
         }
       }
@@ -1040,61 +1161,61 @@ function runActionAnimations(events: GameEvent[]): void {
         const fromCell = cellRef ? rectInGame(cellRef.root) : null;
         const toDiscard = rectInGame(poolRefs.discardTop);
         if (fromCell && toDiscard) {
-          spawnGhost(ev.replaced, fromCell, toDiscard, { faceUp: true, duration: 500, arc: -80, rot: 4, spin: 16, delay: 40 });
+          spawnGhost(ev.replaced, fromCell, toDiscard, {
+            faceUp: true,
+            flip: true,
+            duration: 780,
+            arc: -96,
+            rot: -5,
+            spin: 14,
+            delay: 470,
+          });
+          pulsePile(discardPile, 'is-landed', 560, 470 + 700);
         }
       }
     } else if (ev.type === 'discardReveal') {
-      if (ev.cells && ev.cells.length > 0) {
-        const cellRef = refs.cells[ev.cells[0]];
-        if (cellRef && cellRef.cardEl) {
-          const el = cellRef.cardEl;
-          el.classList.remove('is-revealed');
-          forceReflow(el);
-          el.classList.add('is-revealed');
-          setTimeout(function () { el.classList.remove('is-revealed'); }, 640);
-        }
-      }
       if (ev.card && poolRefs) {
-        const from = rectInGame(poolCenter);
+        const from = poolRefs.pendingCardRect || rectInGame(poolCenter);
         const to = rectInGame(poolRefs.discardTop);
         if (from && to) {
-          spawnGhost(ev.card, from, to, { faceUp: true, duration: 480, arc: -70, rot: -6, spin: 18, delay: 60 });
+          spawnGhost(ev.card, from, to, {
+            faceUp: true,
+            flip: true,
+            duration: 800,
+            arc: -92,
+            rot: -7,
+            spin: 16,
+            delay: 40,
+          });
+          pulsePile(discardPile, 'is-landed', 560, 40 + 720);
         }
       }
     } else if (ev.type === 'hilo' && ev.cells && ev.cells.length > 0) {
       refs.root.classList.remove('is-hilo');
       forceReflow(refs.root);
       refs.root.classList.add('is-hilo');
-      setTimeout(function () { refs.root.classList.remove('is-hilo'); }, 900);
+      setTimeout(function () { refs.root.classList.remove('is-hilo'); }, 1600);
       const to = poolRefs ? rectInGame(poolRefs.discardTop) : null;
+      let lastLand = 0;
       let k = 0;
       for (k = 0; k < ev.cells.length; k++) {
         const cellRef = refs.cells[ev.cells[k]];
-        const from = cellRef ? rectInGame(cellRef.root) : null;
+        const from = cellRef ? rectInGame(cellRef.cardEl || cellRef.root) : null;
         const card = ev.cards && ev.cards[k] ? ev.cards[k] : null;
+        const delay = 130 + k * 130;
         if (from && to) {
           spawnGhost(card, from, to, {
             faceUp: !!card,
-            duration: 520,
-            arc: -90,
-            rot: k % 2 === 0 ? -6 : 6,
-            spin: k % 2 === 0 ? 22 : -22,
-            delay: 50 + k * 55,
+            duration: 800,
+            arc: -118,
+            rot: k % 2 === 0 ? -7 : 7,
+            spin: k % 2 === 0 ? 26 : -26,
+            delay: delay,
           });
         }
+        lastLand = delay + 720;
       }
-    } else if (ev.type === 'initialReveal' && ev.cells) {
-      let k = 0;
-      for (k = 0; k < ev.cells.length; k++) {
-        const cellRef = refs.cells[ev.cells[k]];
-        if (cellRef && cellRef.cardEl) {
-          const el = cellRef.cardEl;
-          el.classList.remove('is-revealed');
-          forceReflow(el);
-          el.classList.add('is-revealed');
-          setTimeout(function () { el.classList.remove('is-revealed'); }, 640);
-        }
-      }
+      if (to) pulsePile(discardPile, 'is-landed', 580, lastLand);
     }
   }
 }
@@ -1394,7 +1515,7 @@ function syncResultOverlay(v: GameView): void {
       currentResultKey = key;
       resultDismissedKey = '';
       clearResultTimer();
-      const delay = motionOk() ? 620 : 0;
+      const delay = motionOk() ? resultRevealDelay : 0;
       if (delay === 0) {
         showResultOverlay(v);
       } else {
@@ -1528,6 +1649,7 @@ function applyView(next: GameView): void {
   const isLobby = next.phase === 'lobby';
   showEl(lobbyScreen, isLobby);
   showEl(gameScreen, !isLobby);
+  showEl(feltLogo, !isLobby);
   showEl(statusbarEl, !isLobby);
   showEl(joinChip, !isLobby);
   if (isLobby) {
@@ -1547,8 +1669,9 @@ function applyView(next: GameView): void {
     renderLobby(next, newEvents);
   } else {
     ensureTable(next, newEvents);
-    syncTable(next);
+    syncTable(next, newEvents);
     runActionAnimations(newEvents);
+    resultRevealDelay = hasHiloEvent(newEvents) ? 1750 : 950;
     syncResultOverlay(next);
   }
   renderTopbar(next);
@@ -1733,6 +1856,7 @@ function boot(): void {
   loadSoundSetting();
   brandEl.innerHTML = brandMarkHtml();
   lobbyLogo.innerHTML = brandMarkHtml();
+  feltLogo.innerHTML = feltLogoHtml();
   startBtnIcon.innerHTML = iconSvg('arrowRight');
   updateJoinChip();
   updateSoundButton();

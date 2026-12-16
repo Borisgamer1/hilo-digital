@@ -161,10 +161,11 @@ async function playRound(tv, phonesById, options) {
     let maxOpen = -Infinity;
     for (let i = 0; i < openBefore.length; i++) if (openBefore[i].value > maxOpen) maxOpen = openBefore[i].value;
     const takeDiscard = !!before.discardTop && openBefore.length > 0 && before.discardTop.value < maxOpen && turns % 2 === 0;
+    // Piles are tapped directly: discard pile takes the top card, draw pile draws.
     if (takeDiscard) {
-      await phone.click('[data-dock="takeDiscard"]');
+      await phone.click('[data-pile="discard"]');
     } else {
-      await phone.click('[data-dock="draw"]');
+      await phone.click('[data-pile="draw"]');
     }
     await phone.waitForFunction(
       () => {
@@ -198,7 +199,8 @@ async function playRound(tv, phonesById, options) {
       await phone.click('[data-dock="mode-discard"]');
       const idx = hidden[turns % hidden.length];
       await phone.click('.cell[data-cell="' + idx + '"]');
-      await phone.click('[data-dock="confirm"]');
+      // Direct tap on the discard pile lays down the selected drawn card.
+      await phone.click('[data-pile="discard"]');
     } else {
       // Swap into the highest open card, otherwise into the first occupied cell.
       const idx = bestOpen ? bestOpen.i : occupied[0];
@@ -397,6 +399,18 @@ async function main() {
     const maxSum = Math.max.apply(null, sums);
     assert(sums[playView.players.findIndex((p) => p.id === playView.starterId)] === maxSum, 'Höchste Startsume beginnt (' + sums.join(', ') + ')');
     ok('Startkarten aufgedeckt, Starter ' + starterPlayer.name + ' (Summen ' + sums.join(', ') + ')');
+    const fsInfo = await phonePages[0].evaluate(() => {
+      const b = document.getElementById('gameFsBtn');
+      return {
+        hidden: !!b.hidden,
+        label: b.getAttribute('aria-label'),
+        supported: window.__HILO_PHONE__.isFullscreenSupported(),
+      };
+    });
+    assert(fsInfo.supported && !fsInfo.hidden && fsInfo.label === 'Vollbild', 'Fullscreen-Button ist sichtbar (' + JSON.stringify(fsInfo) + ')');
+    const noDrawButton = await phonePages[0].locator('[data-dock="draw"], [data-dock="takeDiscard"]').count();
+    assert(noDrawButton === 0, 'Keine versteckten Zieh-Buttons im Dock; Stapel sind die direkten Ziele');
+    ok('Handy: Fullscreen-Button vorhanden, Stapel direkt antippbar');
     await tv.waitForTimeout(500);
     await shot(tv, '07-tv-playing-start.png');
     const starterPhone = phonesById[playView.currentPlayerId];
@@ -407,27 +421,32 @@ async function main() {
     const tvBeforeLoop = await tvView(tv);
     const curPhone = phonesById[tvBeforeLoop.currentPlayerId];
     if (curPhone) {
-      await curPhone.click('[data-dock="draw"]');
+      // Tap the hidden draw pile directly instead of a bottom button.
+      await curPhone.click('[data-pile="draw"]');
       await curPhone.waitForFunction(() => {
         const h = window.__HILO_PHONE__;
         const pv = h.getView();
         return !!(pv && pv.pending && pv.pending.playerId === pv.selfId);
       }, null, { timeout: 20000 });
+      await curPhone.waitForTimeout(700);
       await shot(curPhone, '08b-phone-pending-draw.png');
       await curPhone.click('[data-dock="mode-discard"]');
-      await curPhone.waitForTimeout(200);
+      await curPhone.waitForTimeout(220);
       await shot(curPhone, '08c-phone-pending-discard-mode.png');
-      // Cancel the mode by selecting swap mode again; playRound will take over.
-      await curPhone.click('[data-dock="mode-swap"]');
-      // Swap back with a harmless card: choose the last occupied cell.
       const pv = await phoneView(curPhone);
       const self = pv.players.find((p) => p.id === pv.selfId);
-      let idx = 8;
-      for (let i = 8; i >= 0; i--) {
-        if (self.grid[i].state !== 'empty') { idx = i; break; }
+      let idx = -1;
+      for (let i = 0; i < self.grid.length; i++) {
+        if (self.grid[i].state === 'hidden') { idx = i; break; }
       }
+      assert(idx >= 0, 'Verdeckte Karte für Ablage wählen');
       await curPhone.click('.cell[data-cell="' + idx + '"]');
-      await curPhone.click('[data-dock="confirm"]');
+      // Tap the discard pile to discard the drawn card and reveal the selected card.
+      const discardEnabled = await curPhone.locator('[data-pile="discard"]').isEnabled();
+      assert(discardEnabled, 'Ablagestapel ist zum Ablegen direkt antippbar');
+      await curPhone.click('[data-pile="discard"]');
+      await curPhone.waitForTimeout(180);
+      await shot(curPhone, '08d-phone-discard-reveal.png');
       const prevCur = tvBeforeLoop.currentPlayerId;
       await curPhone.waitForFunction((prevId) => {
         const h = window.__HILO_PHONE__;
@@ -488,7 +507,8 @@ async function main() {
     assert(rr.results[enderIdx].doubled === expected.doubled, 'Verdopplung des Enders stimmt mit der Regel überein');
     assert(rr.gameOver === false, 'Spiel ist nach Runde 1 noch nicht vorbei');
     ok('Wertung stimmt: Summen ' + raw.join(', ') + ' → Punkte ' + rr.results.map((r) => r.points).join(', ') + (expected.doubled ? ' (Ender verdoppelt)' : ' (Ender nicht verdoppelt)'));
-    await tv.waitForTimeout(700);
+    await tv.waitForSelector('#resultOverlay:not([hidden])', { timeout: 8000 });
+    await tv.waitForTimeout(300);
     await shot(tv, '09-tv-round-end.png');
     await shot(phonePages[0], '10-phone-round-result.png');
     const tvResVisible = await tv.locator('#resultOverlay').isVisible();

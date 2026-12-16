@@ -177,7 +177,7 @@ async function main() {
       if (!s.discardPile.length) s.discardPile.push({ id: 'vis-d', color: 'red', value: 4 });
       else s.discardPile[s.discardPile.length - 1] = { id: 'vis-d', color: 'red', value: 4 };
     });
-    await starterPhone.click('[data-dock="takeDiscard"]');
+    await starterPhone.click('[data-pile="discard"]');
     await starterPhone.waitForFunction(
       () => {
         const h = window.__HILO_PHONE__;
@@ -187,6 +187,9 @@ async function main() {
       null,
       { timeout: 20000 }
     );
+    await starterPhone.waitForTimeout(170);
+    await shot(starterPhone, 'visual-phone-take-flight.png');
+    await starterPhone.waitForTimeout(650);
     await shot(starterPhone, 'visual-phone-pending.png');
     await starterPhone.click('.cell[data-cell="2"]');
     await starterPhone.click('[data-dock="confirm"]');
@@ -200,17 +203,17 @@ async function main() {
       starterId,
       { timeout: 20000 }
     );
-    await two.tv.waitForTimeout(180);
+    await two.tv.waitForTimeout(220);
     await shot(two.tv, 'visual-tv-hilo.png');
-    await two.tv.waitForTimeout(900);
+    await two.tv.waitForTimeout(1450);
     await shot(two.tv, 'visual-tv-after-hilo.png');
     await shot(starterPhone, 'visual-phone-after-hilo.png');
 
     // Next player draws: phone view with a pending card.
     const v2b = await two.tv.evaluate(() => window.__HILO_TV__.getView());
     const nextPhone = two.phones[v2b.players.findIndex((p) => p.id === v2b.currentPlayerId)];
-    await nextPhone.waitForSelector('[data-dock="draw"]', { timeout: 20000 });
-    await nextPhone.click('[data-dock="draw"]');
+    await nextPhone.waitForSelector('[data-pile="draw"]:not([disabled])', { timeout: 20000 });
+    await nextPhone.click('[data-pile="draw"]');
     await nextPhone.waitForFunction(
       () => {
         const h = window.__HILO_PHONE__;
@@ -220,13 +223,34 @@ async function main() {
       null,
       { timeout: 20000 }
     );
-    await nextPhone.waitForTimeout(300);
+    await nextPhone.waitForTimeout(170);
+    await shot(nextPhone, 'visual-phone-draw-flight.png');
+    await nextPhone.waitForTimeout(700);
     await shot(nextPhone, 'visual-phone-draw.png');
+    await nextPhone.click('[data-dock="mode-discard"]');
+    const pvNext = await nextPhone.evaluate(() => window.__HILO_PHONE__.getView());
+    const selfNext = pvNext.players.find((p) => p.id === pvNext.selfId);
+    let hiddenIdx = 0;
+    for (let i = 0; i < selfNext.grid.length; i++) {
+      if (selfNext.grid[i].state === 'hidden') { hiddenIdx = i; break; }
+    }
+    await nextPhone.click('.cell[data-cell="' + hiddenIdx + '"]');
+    await nextPhone.waitForTimeout(220);
+    await shot(nextPhone, 'visual-phone-discard-ready.png');
+    await nextPhone.click('[data-pile="discard"]');
+    await nextPhone.waitForTimeout(190);
+    await shot(nextPhone, 'visual-phone-discard-flight.png');
+    await nextPhone.waitForTimeout(950);
+    await shot(nextPhone, 'visual-phone-after-discard.png');
     await closeRoom(two);
 
-    // 4 and 6 players: TV table layouts.
+    // 3, 4, 5 and 6 players: TV table layouts around the larger pool.
+    const three = await buildRoom(browser, 3, '3');
+    await closeRoom(three);
     const four = await buildRoom(browser, 4, '4');
     await closeRoom(four);
+    const five = await buildRoom(browser, 5, '5');
+    await closeRoom(five);
     const six = await buildRoom(browser, 6, '6');
     await closeRoom(six);
 
