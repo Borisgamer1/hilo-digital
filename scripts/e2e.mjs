@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { createStaticServer, listen } from './serve-lib.mjs';
+import { startTurnRelay } from './turn-relay.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const dist = path.join(root, 'dist');
@@ -224,14 +225,29 @@ async function main() {
   const server = createStaticServer(dist);
   await listen(server, PORT, '127.0.0.1');
   let browser;
+  let relay;
   try {
-    // The container has no mDNS resolver, so Chromium's mDNS obfuscation of host
-    // ICE candidates would hide the local IP. Real phones/TVs do not need this.
-    browser = await chromium.launch({ headless: !HEADED, args: ['--disable-features=WebRtcHideLocalIpsWithMdns'] });
+    relay = await startTurnRelay({});
+    // Normal Chromium with mDNS enabled. In this UDP-blocked sandbox the .local
+    // host candidates cannot connect directly, so a local TURN relay (TCP) is
+    // appended via HILO_ICE_SERVERS and the relay candidate path is exercised.
+    browser = await chromium.launch({ headless: !HEADED });
   } catch (e) {
+    if (relay) await relay.close().catch(() => {});
     await new Promise((resolve) => server.close(resolve));
     throw e;
   }
+  console.log('  TURN-Testrelay: ' + relay.url);
+  const makeContext = async (options) => {
+    const ctx = await browser.newContext(options);
+    await ctx.addInitScript(
+      (cfg) => {
+        window.HILO_ICE_SERVERS = [{ urls: cfg.url, username: cfg.username, credential: cfg.credential }];
+      },
+      { url: relay.url, username: relay.username, credential: relay.credential }
+    );
+    return ctx;
+  };
   const errors = [];
   const attachErrors = (page, label) => {
     page.on('pageerror', (err) => errors.push(label + ' pageerror: ' + err.message));
@@ -240,7 +256,7 @@ async function main() {
     });
   };
 
-  const tvCtx = await browser.newContext({ viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 1, locale: 'de-DE' });
+  const tvCtx = await makeContext({ viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 1, locale: 'de-DE' });
   const phoneCtxs = [];
   const tv = await tvCtx.newPage();
   attachErrors(tv, 'TV');
@@ -267,7 +283,7 @@ async function main() {
     step('Drei Handys treten bei (2 per Code-Formular, 1 per Link)');
     const names = ['Anna', 'Boris', 'Cem'];
     for (let i = 0; i < 3; i++) {
-      const ctx = await browser.newContext({
+      const ctx = await makeContext({
         viewport: { width: 390, height: 844 },
         deviceScaleFactor: 2,
         isMobile: true,
@@ -298,6 +314,9 @@ async function main() {
     await tv.waitForTimeout(500);
     await shot(tv, '03-tv-lobby-full.png');
     await shot(phonePages[0], '04-phone-lobby.png');
+    assert(relay.stats.allocations >= 2, 'Chromium nutzt den TURN-Relay (' + relay.stats.allocations + ' Allocations)');
+    assert(relay.stats.sends > 0, 'Daten laufen über den TURN-Relay (' + relay.stats.sends + ' Pakete)');
+    ok('mDNS an: Verbindung über TURN-Testrelay (Allocations ' + relay.stats.allocations + ', Pakete ' + relay.stats.sends + ')');
 
     const selfIds = [];
     for (let i = 0; i < 3; i++) selfIds.push(await phonePages[i].evaluate(() => window.__HILO_PHONE__.getSelfId()));
@@ -306,7 +325,7 @@ async function main() {
     for (let i = 0; i < 3; i++) phonesById[selfIds[i]] = phonePages[i];
 
     // Ein zweiter Versuch mit gleichem Namen muss abgelehnt werden.
-    const extraCtx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, locale: 'de-DE' });
+    const extraCtx = await makeContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, locale: 'de-DE' });
     phoneCtxs.push(extraCtx);
     const extra = await extraCtx.newPage();
     attachErrors(extra, 'Handy Doppelname');
@@ -318,6 +337,24 @@ async function main() {
     assert(errText && errText.toLowerCase().indexOf('name') >= 0, 'Doppelter Name wird abgelehnt (' + errText + ')');
     await extra.close();
     ok('Doppelter Name wird abgelehnt');
+
+    step('Join mit falschem Code versucht es dreimal, bevor die Meldung kommt');
+    const badCtx = await makeContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, locale: 'de-DE' });
+    const bad = await badCtx.newPage();
+    await bad.goto(BASE + '/join.html');
+    await bad.fill('#roomInput', 'ZZZZZ');
+    await bad.fill('#nameInput', 'Test');
+    const badStart = Date.now();
+    await bad.click('#joinBtn');
+    await bad.waitForSelector('#joinError:not([hidden])', { timeout: 45000 });
+    const badErr = await bad.locator('#joinError').textContent();
+    const badAttempts = await bad.evaluate(() => window.__HILO_PHONE__.getLastJoinAttempts());
+    const badMs = Date.now() - badStart;
+    assert(badAttempts === 3, 'Falscher Code versucht 3 Joins (' + badAttempts + ')');
+    assert(badErr && badErr.indexOf('Tisch') >= 0, 'Falscher Code zeigt Tisch-Fehlermeldung (' + badErr + ')');
+    assert(badMs >= 2400, 'Zwischen den Join-Versuchen wird gewartet (' + badMs + ' ms)');
+    ok('Falscher Code: 3 Versuche, Meldung „' + badErr + '“ nach ' + badMs + ' ms');
+    await badCtx.close();
 
     step('Host startet das Spiel, alle decken zwei Startkarten auf');
     await tv.click('#startBtn');
@@ -592,6 +629,7 @@ async function main() {
     console.log('\nE2E BESTANDEN. Screenshots: ' + path.relative(root, shotsDir));
   } finally {
     await browser.close().catch(() => {});
+    if (relay) await relay.close().catch(() => {});
     await new Promise((resolve) => server.close(resolve));
   }
 }

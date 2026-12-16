@@ -11,14 +11,30 @@ import {
   shuffle,
 } from '../src/shared/cards';
 import {
+  DEFAULT_STUN_URLS,
   ROOM_ALPHABET,
   buildJoinUrl,
   generateRoomCode,
+  getDefaultIceServers,
+  getPeerOptions,
   isValidRoomCode,
   normalizeRoomCode,
   parseRoomFromQuery,
   peerIdForRoom,
 } from '../src/shared/protocol';
+
+function withWindow<T>(w: any, fn: () => T): T {
+  const g = globalThis as any;
+  const had = Object.prototype.hasOwnProperty.call(g, 'window');
+  const prev = g.window;
+  g.window = w;
+  try {
+    return fn();
+  } finally {
+    if (had) g.window = prev;
+    else delete g.window;
+  }
+}
 
 describe('card deck', () => {
   it('has exactly 104 cards: values -1..11 in 8 colours', () => {
@@ -127,5 +143,68 @@ describe('room codes, join links and protocol helpers', () => {
     expect(parseRoomFromQuery('?foo=1&room=AB2CD&bar=2')).toBe('AB2CD');
     expect(parseRoomFromQuery('?room=ab%2Dcd')).toBe('ABCD');
     expect(parseRoomFromQuery('')).toBe('');
+  });
+});
+
+describe('PeerJS / ICE options', () => {
+  it('uses reliable STUN servers on several ports and keeps direct paths preferred', () => {
+    const opts = withWindow(undefined, () => getPeerOptions());
+    expect(opts.host).toBe('0.peerjs.com');
+    expect(opts.port).toBe(443);
+    expect(opts.secure).toBe(true);
+    expect(opts.key).toBe('peerjs');
+    expect(opts.config.iceTransportPolicy).toBe('all');
+    const urls: string[] = [];
+    opts.config.iceServers.forEach((s: any) => {
+      if (Array.isArray(s.urls)) urls.push.apply(urls, s.urls);
+      else urls.push(s.urls);
+    });
+    expect(urls).toContain('stun:stun.cloudflare.com:3478');
+    expect(urls).toContain('stun:stun.cloudflare.com:443');
+    expect(urls).toContain('stun:stun.cloudflare.com:53');
+    expect(urls).toContain('stun:stun.l.google.com:19302');
+    expect(DEFAULT_STUN_URLS).toContain('stun:stun.cloudflare.com:3478');
+    // Dead public TURN relays must not delay ICE gathering.
+    expect(urls.join(' ')).not.toContain('0.peerjs.com');
+    expect(urls.join(' ')).not.toContain('openrelay.metered.ca');
+  });
+
+  it('returns fresh default ICE server objects', () => {
+    const a = getDefaultIceServers();
+    const b = getDefaultIceServers();
+    expect(a).not.toBe(b);
+    expect((a[0].urls as string[]).slice()).toEqual((b[0].urls as string[]).slice());
+    (a[0].urls as string[]).push('stun:mutated.example:3478');
+    expect(b[0].urls).not.toContain('stun:mutated.example:3478');
+  });
+
+  it('appends TURN relays from window.HILO_ICE_SERVERS without dropping STUN', () => {
+    const turn = {
+      urls: ['turn:relay.example:3478?transport=udp', 'turn:relay.example:3478?transport=tcp', 'turns:relay.example:443?transport=tcp'],
+      username: 'user',
+      credential: 'secret',
+    };
+    const opts = withWindow({ HILO_ICE_SERVERS: [turn] }, () => getPeerOptions());
+    expect(opts.config.iceTransportPolicy).toBe('all');
+    const servers = opts.config.iceServers;
+    expect(servers).toHaveLength(2);
+    expect(servers[0].urls).toContain('stun:stun.cloudflare.com:3478');
+    expect(servers[1]).toEqual(turn);
+  });
+
+  it('lets window.HILO_PEER_CONFIG override broker and ICE config', () => {
+    const customConfig = { iceServers: [{ urls: 'stun:custom.example:3478' }] };
+    const opts = withWindow(
+      {
+        HILO_ICE_SERVERS: [{ urls: 'turn:ignored.example:3478' }],
+        HILO_PEER_CONFIG: { host: 'peer.example', port: 8443, path: '/peer', secure: true, key: 'mykey', config: customConfig },
+      },
+      () => getPeerOptions()
+    );
+    expect(opts.host).toBe('peer.example');
+    expect(opts.port).toBe(8443);
+    expect(opts.path).toBe('/peer');
+    expect(opts.key).toBe('mykey');
+    expect(opts.config).toBe(customConfig);
   });
 });

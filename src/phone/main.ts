@@ -78,6 +78,10 @@ interface CellRef {
 }
 
 const SESSION_KEY = 'hilo.session.v1';
+const JOIN_MAX_ATTEMPTS = 3;
+const JOIN_ATTEMPT_TIMEOUT = 12000;
+const JOIN_RETRY_PAUSE = 1200;
+const RESUME_ATTEMPT_TIMEOUT = 9000;
 
 let view: GameView | null = null;
 let selfId: string | null = null;
@@ -90,6 +94,9 @@ let peer: any = null;
 let conn: any = null;
 let gen = 0;
 let joinTimer: number | null = null;
+let joinRetryTimer: number | null = null;
+let joinAttempt = 0;
+let lastJoinAttempts = 0;
 let reconnectTimer: number | null = null;
 let reconnectAttempts = 0;
 let lastSeen = 0;
@@ -232,12 +239,15 @@ function startJoin(room: string, name: string, resume?: { playerId: string; resu
   view = null;
   selfId = null;
   connState = 'connecting';
+  joinAttempt = 1;
+  lastJoinAttempts = 0;
   joinErrorText = '';
   renderJoinScreen();
   openConnection('join');
 }
 
 function failJoin(message: string): void {
+  lastJoinAttempts = joinAttempt;
   const room = pendingJoin ? pendingJoin.room : (session ? session.room : roomInput.value);
   const name = pendingJoin ? pendingJoin.name : (session ? session.name : nameInput.value);
   destroyConnection();
@@ -249,11 +259,28 @@ function failJoin(message: string): void {
   view = null;
   selfId = null;
   connState = 'idle';
+  joinAttempt = 0;
   pendingJoin = null;
   if (room) roomInput.value = room;
   if (name) nameInput.value = name;
   joinErrorText = message;
   renderJoinScreen();
+}
+
+/** Repeats a failed join (up to JOIN_MAX_ATTEMPTS total) before showing the error. */
+function retryOrFailJoin(message: string): void {
+  if (joined || !pendingJoin || connState !== 'connecting') return;
+  if (joinAttempt < JOIN_MAX_ATTEMPTS) {
+    joinAttempt += 1;
+    destroyConnection();
+    joinRetryTimer = window.setTimeout(function () {
+      joinRetryTimer = null;
+      if (joined || !pendingJoin || connState !== 'connecting') return;
+      openConnection('join');
+    }, JOIN_RETRY_PAUSE);
+    return;
+  }
+  failJoin(message);
 }
 
 function handleRejected(msg: any): void {
@@ -269,6 +296,7 @@ function handleRejected(msg: any): void {
   view = null;
   selfId = null;
   connState = 'idle';
+  joinAttempt = 0;
   pendingJoin = null;
   if (room) roomInput.value = room;
   if (name) nameInput.value = name;
@@ -286,6 +314,11 @@ function handleWelcome(msg: any): void {
     window.clearTimeout(joinTimer);
     joinTimer = null;
   }
+  if (joinRetryTimer) {
+    window.clearTimeout(joinRetryTimer);
+    joinRetryTimer = null;
+  }
+  joinAttempt = 0;
   const wasReconnect = joined || !!(pendingJoin && pendingJoin.resume) || !!msg.resumed;
   const room = (pendingJoin && pendingJoin.room) || (session && session.room) || (msg.view && msg.view.roomCode) || '';
   const name = (pendingJoin && pendingJoin.name) || (session && session.name) || '';
@@ -326,6 +359,10 @@ function destroyConnection(): void {
     window.clearTimeout(joinTimer);
     joinTimer = null;
   }
+  if (joinRetryTimer) {
+    window.clearTimeout(joinRetryTimer);
+    joinRetryTimer = null;
+  }
   const c = conn;
   conn = null;
   if (c) {
@@ -361,12 +398,12 @@ function openConnection(kind: 'join' | 'resume'): void {
     joinTimer = null;
     if (myGen !== gen) return;
     if (kind === 'join') {
-      failJoin('Tisch antwortet nicht.');
+      retryOrFailJoin('Tisch antwortet nicht.');
     } else {
       destroyConnection();
       scheduleReconnect();
     }
-  }, kind === 'resume' ? 9000 : 12000);
+  }, kind === 'resume' ? RESUME_ATTEMPT_TIMEOUT : JOIN_ATTEMPT_TIMEOUT);
 
   p.on('open', function () {
     if (myGen !== gen) return;
@@ -374,7 +411,7 @@ function openConnection(kind: 'join' | 'resume'): void {
     try {
       c = p.connect(peerIdForRoom(room), { reliable: true, serialization: 'json' });
     } catch (e) {
-      if (kind === 'join') failJoin('Verbindung fehlgeschlagen.');
+      if (kind === 'join') retryOrFailJoin('Verbindung fehlgeschlagen.');
       else {
         destroyConnection();
         scheduleReconnect();
@@ -398,7 +435,7 @@ function openConnection(kind: 'join' | 'resume'): void {
       try {
         c.send(msg);
       } catch (e) {
-        if (kind === 'join') failJoin('Verbindung fehlgeschlagen.');
+        if (kind === 'join') retryOrFailJoin('Verbindung fehlgeschlagen.');
         else {
           destroyConnection();
           scheduleReconnect();
@@ -431,7 +468,7 @@ function openConnection(kind: 'join' | 'resume'): void {
 
 function onConnectionLost(kind: 'join' | 'resume'): void {
   if (kind === 'join' && !joined) {
-    failJoin('Verbindung abgebrochen.');
+    retryOrFailJoin('Verbindung abgebrochen.');
     return;
   }
   if (joined) {
@@ -447,14 +484,14 @@ function onConnectionLost(kind: 'join' | 'resume'): void {
 function onPeerError(err: any, kind: 'join' | 'resume'): void {
   const type = err && err.type ? String(err.type) : '';
   if (kind === 'join' && !joined) {
-    if (type === 'peer-unavailable') {
-      failJoin('Tisch nicht gefunden.');
-    } else if (type === 'browser-incompatible') {
+    if (type === 'browser-incompatible') {
       failJoin('Browser nicht unterstützt.');
+    } else if (type === 'peer-unavailable') {
+      retryOrFailJoin('Tisch nicht gefunden.');
     } else if (type === 'network' || type === 'server-error' || type === 'socket-error' || type === 'socket-closed' || type === 'unavailable-id') {
-      failJoin('Server nicht erreichbar.');
+      retryOrFailJoin('Server nicht erreichbar.');
     } else {
-      failJoin('Verbindung fehlgeschlagen.');
+      retryOrFailJoin('Verbindung fehlgeschlagen.');
     }
     return;
   }
@@ -523,6 +560,7 @@ function leaveSeat(): void {
   view = null;
   selfId = null;
   connState = 'idle';
+  joinAttempt = 0;
   pendingJoin = null;
   actionLock = false;
   clearLockTimer();
@@ -1443,6 +1481,8 @@ function init(): void {
     getRoomCode: function () { return view ? view.roomCode : (session ? session.room : ''); },
     isJoined: function () { return joined; },
     isLocked: function () { return actionLock; },
+    getJoinAttempts: function () { return joinAttempt; },
+    getLastJoinAttempts: function () { return lastJoinAttempts; },
   };
 }
 

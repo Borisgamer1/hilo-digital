@@ -82,10 +82,42 @@ export interface PeerOptions {
 }
 
 /**
+ * Public STUN servers for direct connections and NAT traversal. Cloudflare
+ * also answers on 443 and 53 for networks that block UDP 3478.
+ * Chrome hides local host candidates behind mDNS (.local); STUN gives both
+ * sides their public srflx candidates even when mDNS is unavailable.
+ */
+export const DEFAULT_STUN_URLS: string[] = [
+  'stun:stun.cloudflare.com:3478',
+  'stun:stun.cloudflare.com:443',
+  'stun:stun.cloudflare.com:53',
+  'stun:stun.l.google.com:19302',
+  'stun:stun1.l.google.com:19302',
+];
+
+/**
+ * ICE servers for PeerJS. Direct connections stay preferred:
+ * iceTransportPolicy is 'all' (never 'relay').
+ *
+ * There is currently no reliable free public TURN relay: Open Relay
+ * (metered.ca) and the PeerJS cloud TURN were discontinued. Working TURN
+ * servers (UDP/TCP/TLS 443) can be appended via window.HILO_ICE_SERVERS:
+ *   window.HILO_ICE_SERVERS = [{ urls: [...], username: '...', credential: '...' }];
+ */
+export function getDefaultIceServers(): any[] {
+  return [{ urls: DEFAULT_STUN_URLS.slice() }];
+}
+
+/**
  * PeerJS 1.3.x settings. Defaults to the free public PeerJS cloud broker.
  * A self-hosted PeerServer can be configured with window.HILO_PEER_CONFIG.
  */
 export function getPeerOptions(): PeerOptions {
+  const w = typeof window !== 'undefined' ? (window as any) : null;
+  const extra = w && Object.prototype.toString.call(w.HILO_ICE_SERVERS) === '[object Array]' ? w.HILO_ICE_SERVERS : [];
+  const iceServers: any[] = getDefaultIceServers();
+  let i = 0;
+  for (i = 0; i < extra.length; i++) iceServers.push(extra[i]);
   const defaults: PeerOptions = {
     debug: 1,
     host: '0.peerjs.com',
@@ -94,15 +126,10 @@ export function getPeerOptions(): PeerOptions {
     secure: true,
     key: 'peerjs',
     config: {
-      iceServers: [
-        { urls: 'stun:stun.l.google.com:19302' },
-        { urls: 'stun:stun1.l.google.com:19302' },
-        // Free public TURN relay that ships with PeerJS cloud.
-        { urls: 'turn:0.peerjs.com:3478', username: 'peerjs', credential: 'peerjsp' },
-      ],
+      iceServers: iceServers,
+      iceTransportPolicy: 'all',
     },
   };
-  const w = typeof window !== 'undefined' ? (window as any) : null;
   const custom = w && w.HILO_PEER_CONFIG ? w.HILO_PEER_CONFIG : null;
   if (!custom) return defaults;
   return {

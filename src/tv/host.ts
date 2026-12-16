@@ -63,6 +63,8 @@ export function createHost(initialRoomCode: string | null, cb: HostCallbacks): H
   const playerConns: { [playerId: string]: any } = {};
   let reconnectTimer: any = null;
   let fallbackTimer: any = null;
+  let openTimer: any = null;
+  let hostReconnectAttempts = 0;
   let codeRetries = 0;
 
   function send(entry: ConnEntry, msg: HostToClient): void {
@@ -267,6 +269,7 @@ export function createHost(initialRoomCode: string | null, cb: HostCallbacks): H
   }
 
   function closePeer(): void {
+    if (openTimer) { clearTimeout(openTimer); openTimer = null; }
     const old = peer;
     peer = null;
     if (!old) return;
@@ -280,10 +283,15 @@ export function createHost(initialRoomCode: string | null, cb: HostCallbacks): H
 
   function scheduleReconnect(p: any): void {
     if (closing || reconnectTimer) return;
+    const attempt = hostReconnectAttempts;
+    hostReconnectAttempts += 1;
+    const delay = attempt === 0 ? 1200 : Math.min(1200 * Math.pow(1.8, attempt), 6000);
     reconnectTimer = setTimeout(function () {
       reconnectTimer = null;
       if (closing || p !== peer) return;
       if (p && !p.destroyed && p._hiloOpened && p.disconnected) {
+        // Try the cheap signaling reconnect first; recreate if it does not open.
+        p._hiloOpened = false;
         try {
           p.reconnect();
         } catch (e) {
@@ -294,12 +302,12 @@ export function createHost(initialRoomCode: string | null, cb: HostCallbacks): H
         fallbackTimer = setTimeout(function () {
           fallbackTimer = null;
           if (closing || p !== peer) return;
-          if (!p || p.destroyed || p.disconnected) recreatePeer();
-        }, 4500);
+          if (!p || p.destroyed || p.disconnected || !p._hiloOpened) recreatePeer();
+        }, 5000);
       } else {
         recreatePeer();
       }
-    }, 1600);
+    }, delay);
   }
 
   function recreatePeer(): void {
@@ -317,19 +325,26 @@ export function createHost(initialRoomCode: string | null, cb: HostCallbacks): H
       p = new Peer(peerIdForRoom(roomCode), getPeerOptions());
     } catch (e) {
       cb.onStatus('signaling-lost');
-      reconnectTimer = setTimeout(function () {
-        reconnectTimer = null;
-        if (!closing) recreatePeer();
-      }, 2500);
+      scheduleReconnect(peer);
       return;
     }
     peer = p;
     p._hiloOpened = false;
+    if (openTimer) clearTimeout(openTimer);
+    openTimer = setTimeout(function () {
+      openTimer = null;
+      if (closing || p !== peer || p._hiloOpened) return;
+      cb.onStatus('signaling-lost');
+      scheduleReconnect(p);
+    }, 12000);
 
     p.on('open', function () {
       if (p !== peer) return;
       p._hiloOpened = true;
+      hostReconnectAttempts = 0;
       codeRetries = 0;
+      if (openTimer) { clearTimeout(openTimer); openTimer = null; }
+      if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
       if (fallbackTimer) { clearTimeout(fallbackTimer); fallbackTimer = null; }
       cb.onStatus('ready');
       broadcast();
@@ -447,6 +462,7 @@ export function createHost(initialRoomCode: string | null, cb: HostCallbacks): H
       closing = true;
       if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
       if (fallbackTimer) { clearTimeout(fallbackTimer); fallbackTimer = null; }
+      if (openTimer) { clearTimeout(openTimer); openTimer = null; }
       entries.forEach(function (entry) {
         try { entry.conn.close(); } catch (e) { /* ignore */ }
       });
