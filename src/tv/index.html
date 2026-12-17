@@ -18,7 +18,6 @@
           <div class="brand" id="brand"></div>
           <div class="topbar-center" id="topbarCenter"></div>
           <div class="topbar-actions">
-            <button class="join-chip" id="joinChip" type="button" hidden></button>
             <button class="icon-btn" id="soundBtn" type="button" aria-label="Ton aus"></button>
             <button class="icon-btn" id="fsBtn" type="button" aria-label="Vollbild"></button>
           </div>
@@ -35,12 +34,7 @@
               <span class="roster-count" id="rosterCount">0 / 6</span>
             </div>
             <div class="roster" id="roster"></div>
-            <div class="lobby-cta">
-              <button class="btn btn-primary btn-xl" id="startBtn" type="button">
-                <span id="startBtnLabel">Spiel starten</span>
-                <span class="btn-icon" id="startBtnIcon"></span>
-              </button>
-            </div>
+            <div class="lobby-hint" id="lobbyHint"></div>
           </div>
         </section>
 
@@ -49,14 +43,12 @@
           <div class="pool" id="pool">
             <div class="pile pile-draw" id="drawPile">
               <div class="pile-stack" id="drawStack"></div>
-              <div class="pile-label">Stapel</div>
-              <div class="pile-count" id="drawCount">0</div>
+              <div class="pile-caption"><span class="pile-label">Stapel</span><span class="pile-count" id="drawCount">0</span></div>
             </div>
             <div class="pool-center" id="poolCenter"></div>
             <div class="pile pile-discard" id="discardPile">
               <div class="pile-stack" id="discardStack"></div>
-              <div class="pile-label">Ablage</div>
-              <div class="pile-count" id="discardCount">0</div>
+              <div class="pile-caption"><span class="pile-label">Ablage</span><span class="pile-count" id="discardCount">0</span></div>
             </div>
           </div>
           <div class="fx-layer" id="fxLayer" aria-hidden="true"></div>
@@ -66,15 +58,11 @@
           <div class="status-left">
             <span class="status-text" id="statusText"></span>
           </div>
-          <div class="status-right">
-            <button class="status-url" id="statusUrl" type="button" data-action="open-join"></button>
-            <button class="status-action" id="statusAction" type="button" hidden></button>
-            <button class="status-primary" id="statusPrimary" type="button" hidden></button>
-          </div>
+          <div class="status-right" id="statusRight"></div>
         </footer>
 
         <div class="banner" id="banner" aria-live="polite"></div>
-        <div class="overlay" id="joinOverlay" hidden></div>
+        <div class="last-round" id="lastRound" aria-live="assertive" hidden></div>
         <div class="overlay" id="resultOverlay" hidden></div>
         <div class="overlay" id="connectOverlay" hidden></div>
         <div class="toast" id="toast" role="status"></div>

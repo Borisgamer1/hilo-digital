@@ -4,13 +4,16 @@ import {
   GameState,
   HILO_LINES,
   applyAction,
+  autoHiloDirection,
   autoPlayOfflineTurn,
   autoRevealForOfflinePlayer,
   canStartGame,
+  compactGrid,
   createLobby,
   findHiloLines,
   findPlayer,
   gridSum,
+  hasDiagonalHilo,
   hasNoHidden,
   hiddenCount,
   initialRevealedCount,
@@ -462,10 +465,10 @@ describe('HILO detection and removal', () => {
     ok(applyAction(state, { type: 'discardReveal', playerId: 'p1', index: 2 }, rng));
 
     const p1 = state.players[0];
-    expect(p1.grid[0]).toBeNull();
-    expect(p1.grid[1]).toBeNull();
-    expect(p1.grid[2]).toBeNull();
-    expect(p1.revealed[0]).toBe(false);
+    // The cleared top row slides the two rows below upward (columns compact).
+    expect(p1.grid.slice(0, 6)).toEqual([cards[3], cards[4], cards[5], cards[6], cards[7], cards[8]]);
+    expect(p1.grid.slice(6)).toEqual([null, null, null]);
+    expect(p1.revealed).toEqual([true, true, true, true, true, false, false, false, false]);
     expect(hiddenCount(p1)).toBe(1);
     expect(occupiedCount(p1)).toBe(6);
     expect(openCount(p1)).toBe(5);
@@ -478,6 +481,9 @@ describe('HILO detection and removal', () => {
     const hilo = state.events.filter(function (e) { return e.type === 'hilo'; });
     expect(hilo).toHaveLength(1);
     expect(hilo[0].cells).toEqual([0, 1, 2]);
+    expect(hilo[0].direction).toBe('up');
+    expect(hilo[0].cards).toEqual([cards[0], cards[1], cards[2]]);
+    expect(hilo[0].moves && hilo[0].moves.length).toBe(6);
     expect(deckTotal(state)).toBe(104);
   });
 
@@ -496,11 +502,17 @@ describe('HILO detection and removal', () => {
         cards[cell] = c(tc.cells[0] === 0 && tc.cells[2] === 8 ? 'blue' : tc.cells[0] === 2 && tc.cells[2] === 6 ? 'navy' : 'pink', tc.values[i]);
       });
       const p1 = setGrid(state, 'p1', cards, tc.cells);
+      const removedIds = tc.cells.map(function (cell) { return cards[cell].id; });
       const before = state.discardPile.length;
       const outcome = resolveHilos(state, p1, false);
       expect(outcome).not.toBeNull();
       expect(outcome!.cells).toEqual(tc.cells.slice().sort(function (a, b) { return a - b; }));
-      tc.cells.forEach(function (cell) { expect(p1.grid[cell]).toBeNull(); });
+      // Removed cards left the grid; the other six slid together without gaps.
+      p1.grid.forEach(function (card) {
+        if (card) expect(removedIds).not.toContain(card.id);
+      });
+      expect(occupiedCount(p1)).toBe(6);
+      expect(outcome!.waves[0].direction).toBe(tc.cells[1] - tc.cells[0] === 3 ? 'left' : 'up');
       expect(state.discardPile).toHaveLength(before + 3);
       expect(state.discardPile[state.discardPile.length - 1].value).toBe(tc.min);
       expect(state.discardPile[state.discardPile.length - 1].color).toBe(cards[tc.cells[0]].color);
@@ -521,9 +533,9 @@ describe('HILO detection and removal', () => {
     ok(applyAction(state, { type: 'takeDiscard', playerId: 'p1' }, rng));
     ok(applyAction(state, { type: 'swap', playerId: 'p1', index: 2 }, rng));
     const p1 = state.players[0];
-    expect(p1.grid[0]).toBeNull();
-    expect(p1.grid[1]).toBeNull();
-    expect(p1.grid[2]).toBeNull();
+    expect(occupiedCount(p1)).toBe(6);
+    expect(p1.grid.slice(0, 6).every(function (card) { return card !== null; })).toBe(true);
+    expect(p1.grid[0]).toEqual(cards[3]);
     // The old hidden ink 9 went to the discard first; HILO cards were placed above it.
     expect(state.discardPile[state.discardPile.length - 4]).toEqual(cards[2]);
     expect(state.discardPile[state.discardPile.length - 1]).toEqual(cards[0]); // red 1 on top
@@ -540,11 +552,13 @@ describe('HILO detection and removal', () => {
     const p1 = setGrid(state, 'p1', cards, [1, 3, 4, 5, 7]);
     const outcome = resolveHilos(state, p1, false);
     expect(outcome!.cells).toEqual([1, 3, 4, 5, 7]);
-    expect(outcome!.cards.map(function (x) { return x.value; })).toEqual([7, 6, 4, 3, 2]);
+    // Event cards follow the ascending cell order.
+    expect(outcome!.cards.map(function (x) { return x.value; })).toEqual([6, 3, 4, 2, 7]);
+    // Discard order still puts the lowest removed card on top.
     expect(state.discardPile[state.discardPile.length - 1].value).toBe(2);
-    [1, 3, 4, 5, 7].forEach(function (cell) { expect(p1.grid[cell]).toBeNull(); });
-    expect(p1.grid[0]).toBeNull();
-    expect(p1.grid[2]).toBeNull();
+    expect(state.discardPile[state.discardPile.length - 2].value).toBe(3);
+    expect(outcome!.waves[0].direction).toBe('up');
+    expect(occupiedCount(p1)).toBe(0);
   });
 
   it('removes all nine cards of a single-colour layout', () => {
@@ -568,6 +582,211 @@ describe('HILO detection and removal', () => {
     const p1 = setGrid(state, 'p1', cards, allCells());
     expect(resolveHilos(state, p1, false)).toBeNull();
     expect(occupiedCount(p1)).toBe(9);
+  });
+});
+
+describe('HILO compaction and diagonal direction choice', () => {
+  function ids(grid: (Card | null)[]): (string | null)[] {
+    return grid.map(function (card) { return card ? card.id : null; });
+  }
+
+  it('recognises line kinds and picks the automatic direction', () => {
+    expect(hasDiagonalHilo([[0, 1, 2]])).toBe(false);
+    expect(hasDiagonalHilo([[0, 3, 6]])).toBe(false);
+    expect(hasDiagonalHilo([[0, 4, 8]])).toBe(true);
+    expect(hasDiagonalHilo([[2, 4, 6]])).toBe(true);
+    expect(autoHiloDirection([[0, 1, 2]])).toBe('up');
+    expect(autoHiloDirection([[0, 3, 6]])).toBe('left');
+    expect(autoHiloDirection([[0, 4, 8]])).toBe('up');
+    expect(autoHiloDirection([[0, 1, 2], [0, 3, 6]])).toBe('up');
+  });
+
+  it('slides a cleared diagonal into two full rows (up) or two full columns (left)', () => {
+    const cards = safeCards([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    const grid: (Card | null)[] = cards.slice();
+    grid[0] = null;
+    grid[4] = null;
+    grid[8] = null;
+    const revealed = [false, true, true, true, false, true, false, true, false];
+    const up = compactGrid(grid, revealed, 'up');
+    expect(ids(up.grid)).toEqual([
+      cards[3].id, cards[1].id, cards[2].id,
+      cards[6].id, cards[7].id, cards[5].id,
+      null, null, null,
+    ]);
+    // Two closed rows of three, no gaps.
+    expect(up.grid.slice(0, 6).every(function (card) { return card !== null; })).toBe(true);
+    expect(up.grid.slice(6)).toEqual([null, null, null]);
+    // Hidden/revealed flags travel with their card (card 6 was face down).
+    expect(up.revealed[3]).toBe(false);
+    expect(up.revealed[0]).toBe(true);
+    expect(up.moves).toEqual([
+      { from: 3, to: 0, card: cards[3] },
+      { from: 6, to: 3, card: cards[6] },
+      { from: 7, to: 4, card: cards[7] },
+    ]);
+
+    const left = compactGrid(grid, revealed, 'left');
+    expect(ids(left.grid)).toEqual([
+      cards[1].id, cards[2].id, null,
+      cards[3].id, cards[5].id, null,
+      cards[6].id, cards[7].id, null,
+    ]);
+    expect(left.moves).toEqual([
+      { from: 1, to: 0, card: cards[1] },
+      { from: 2, to: 1, card: cards[2] },
+      { from: 5, to: 4, card: cards[5] },
+    ]);
+  });
+
+  it('removes empty columns when sliding up and empty rows when sliding left', () => {
+    const cards = safeCards([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    // Cross HILO (cells 0,1,2 and 0,3,6 removed): remaining 4,5,7,8.
+    const grid: (Card | null)[] = [null, null, null, null, cards[4], cards[5], null, cards[7], cards[8]];
+    const rev = [false, false, false, false, true, true, false, true, true];
+    const up = compactGrid(grid, rev, 'up');
+    expect(ids(up.grid)).toEqual([
+      cards[4].id, cards[5].id, null,
+      cards[7].id, cards[8].id, null,
+      null, null, null,
+    ]);
+  });
+
+  function setupDiagonalTurn(direction: 'up' | 'left'): { state: GameState; rng: ReturnType<typeof createRng> } {
+    const g = makePlayingGame(['Anna', 'Ben']);
+    const cards = safeCards([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    cards[0] = c('red', 1);
+    cards[4] = c('red', 4);
+    // cell 8 is hidden (blue); the discard top red 9 completes the diagonal.
+    setGrid(g.state, 'p1', cards, [0, 1, 2, 3, 4, 5, 6, 7]);
+    setValues(g.state, 'p2', [0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 1, 2, 3, 4, 5, 6]);
+    g.state.discardPile = [c('red', 9)];
+    giveTurn(g.state, 'p1');
+    ok(applyAction(g.state, { type: 'takeDiscard', playerId: 'p1' }, g.rng));
+    ok(applyAction(g.state, { type: 'swap', playerId: 'p1', index: 8 }, g.rng));
+    const p1 = g.state.players[0];
+    expect(g.state.pendingHilo).toMatchObject({ playerId: 'p1', cells: [0, 4, 8], diagonal: true });
+    expect(g.state.pendingHilo!.cards.map(function (x) { return x.value; })).toEqual([1, 4, 9]);
+    expect(g.state.pendingHilo!.lines).toEqual([[0, 4, 8]]);
+    expect(g.state.currentPlayerId).toBe('p1');
+    expect(g.state.events.some(function (e) { return e.type === 'hiloPending' && e.playerId === 'p1'; })).toBe(true);
+    expect(g.state.events.some(function (e) { return e.type === 'hilo'; })).toBe(false);
+    // Cards are still on the grid while the player chooses.
+    expect(p1.grid[0]).toEqual(cards[0]);
+    expect(p1.grid[4]).toEqual(cards[4]);
+    expect(occupiedCount(p1)).toBe(9);
+    // No other action is allowed while the direction is open.
+    const draw = applyAction(g.state, { type: 'draw', playerId: 'p1' }, g.rng);
+    expect(draw.ok).toBe(false);
+    if (!draw.ok) expect(draw.code).toBe('hilo_choice');
+    const early = applyAction(g.state, { type: 'swap', playerId: 'p1', index: 0 }, g.rng);
+    expect(early.ok).toBe(false);
+    if (!early.ok) expect(early.code).toBe('hilo_choice');
+    const foreign = applyAction(g.state, { type: 'resolveHilo', playerId: 'p2', direction: direction }, g.rng);
+    expect(foreign.ok).toBe(false);
+    if (!foreign.ok) expect(foreign.code).toBe('not_your_turn');
+    const badDir = applyAction(g.state, { type: 'resolveHilo', playerId: 'p1', direction: 'diagonal' as any }, g.rng);
+    expect(badDir.ok).toBe(false);
+    if (!badDir.ok) expect(badDir.code).toBe('invalid_direction');
+    expect(g.state.pendingHilo).not.toBeNull();
+    return g;
+  }
+
+  it('holds a diagonal HILO open for the direction choice and slides left on request', () => {
+    const g = setupDiagonalTurn('left');
+    const p1 = g.state.players[0];
+    const old = p1.grid.slice();
+    ok(applyAction(g.state, { type: 'resolveHilo', playerId: 'p1', direction: 'left' }, g.rng));
+    expect(g.state.pendingHilo).toBeNull();
+    const hilo = g.state.events.filter(function (e) { return e.type === 'hilo'; });
+    expect(hilo).toHaveLength(1);
+    expect(hilo[0].cells).toEqual([0, 4, 8]);
+    expect(hilo[0].direction).toBe('left');
+    expect(hilo[0].moves && hilo[0].moves.length).toBe(3);
+    // Rows slide left: cells 0,1 <- old 1,2; 3,4 <- old 3,5; 6,7 <- old 6,7.
+    expect(p1.grid.slice(0, 8).map(function (card) { return card ? card.id : null; })).toEqual([
+      (old[1] as Card).id, (old[2] as Card).id, null, (old[3] as Card).id, (old[5] as Card).id, null, (old[6] as Card).id, (old[7] as Card).id,
+    ]);
+    expect(p1.grid[8]).toBeNull();
+    expect(occupiedCount(p1)).toBe(6);
+    expect(g.state.currentPlayerId).toBe('p2');
+    expect(deckTotal(g.state)).toBe(104);
+  });
+
+  it('slides columns up on request and keeps two closed rows', () => {
+    const g = setupDiagonalTurn('up');
+    const p1 = g.state.players[0];
+    const old = p1.grid.slice();
+    ok(applyAction(g.state, { type: 'resolveHilo', playerId: 'p1', direction: 'up' }, g.rng));
+    // Columns slide up: col0 <- old 3,6; col1 <- old 1,7; col2 <- old 2,5.
+    expect(p1.grid.slice(0, 6).map(function (card) { return card ? card.id : null; })).toEqual([
+      (old[3] as Card).id, (old[1] as Card).id, (old[2] as Card).id, (old[6] as Card).id, (old[7] as Card).id, (old[5] as Card).id,
+    ]);
+    expect(p1.grid.slice(6)).toEqual([null, null, null]);
+    expect(occupiedCount(p1)).toBe(6);
+    expect(p1.grid.slice(0, 6).every(function (card) { return card !== null; })).toBe(true);
+    const hilo = g.state.events.filter(function (e) { return e.type === 'hilo'; });
+    expect(hilo).toHaveLength(1);
+    expect(hilo[0].direction).toBe('up');
+    expect(hilo[0].moves && hilo[0].moves.length).toBe(3);
+    expect(g.state.currentPlayerId).toBe('p2');
+  });
+
+  it('auto-slides straight HILOs without asking for a direction', () => {
+    const g = makePlayingGame(['Anna', 'Ben']);
+    const cards = safeCards([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    cards[0] = c('green', 1);
+    cards[1] = c('green', 2);
+    cards[2] = c('green', 3);
+    const p1 = setGrid(g.state, 'p1', cards, [0, 1, 2, 3, 4, 5, 6, 7]);
+    const outcome = resolveHilos(g.state, p1, false);
+    expect(outcome).not.toBeNull();
+    expect(outcome!.waves).toHaveLength(1);
+    expect(outcome!.waves[0].direction).toBe('up');
+    expect(occupiedCount(p1)).toBe(6);
+    // Column HILO: cells 0,3,6 slide left.
+    const g2 = makePlayingGame(['Anna', 'Ben']);
+    const cards2 = safeCards([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    cards2[0] = c('green', 1);
+    cards2[3] = c('green', 2);
+    cards2[6] = c('green', 3);
+    const p2 = setGrid(g2.state, 'p1', cards2, [0, 1, 2, 3, 4, 5, 6, 7]);
+    const outcome2 = resolveHilos(g2.state, p2, false);
+    expect(outcome2!.waves[0].direction).toBe('left');
+    // Rows pack left and empty rows disappear: first row <- old 1,2; ...
+    expect(p2.grid[0]).toEqual(cards2[1]);
+    expect(p2.grid[2]).toBeNull();
+    expect(occupiedCount(p2)).toBe(6);
+  });
+
+  it('cascades when sliding creates a new line', () => {
+    const g = makePlayingGame(['Anna', 'Ben']);
+    const cards = safeCards([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    cards[0] = c('red', 1);
+    cards[4] = c('red', 4);
+    cards[8] = c('red', 8);
+    // Blue row 1,2,3 and green row 5,6,7: sliding the red diagonal up
+    // produces a blue row, then a green row, then an empty layout.
+    cards[1] = c('blue', 1);
+    cards[2] = c('blue', 2);
+    cards[3] = c('blue', 3);
+    cards[5] = c('green', 5);
+    cards[6] = c('green', 6);
+    cards[7] = c('green', 7);
+    const p1 = setGrid(g.state, 'p1', cards, allCells());
+    const outcome = resolveHilos(g.state, p1, false);
+    expect(outcome).not.toBeNull();
+    // Wave 1 clears the red diagonal; sliding up makes a blue row and a green
+    // row at the same time, so wave 2 clears both and the layout is empty.
+    expect(outcome!.waves).toHaveLength(2);
+    expect(outcome!.waves[0].direction).toBe('up');
+    expect(outcome!.waves[0].cells).toEqual([0, 4, 8]);
+    expect(outcome!.waves[1].cells).toEqual([0, 1, 2, 3, 4, 5]);
+    expect(outcome!.waves[1].cards.map(function (x) { return x.color; })).toEqual(['blue', 'blue', 'blue', 'green', 'green', 'green']);
+    expect(outcome!.waves[1].direction).toBe('up');
+    expect(occupiedCount(p1)).toBe(0);
+    expect(deckTotal(g.state)).toBe(104);
+    expect(g.state.events.filter(function (e) { return e.type === 'hilo'; })).toHaveLength(2);
   });
 });
 
@@ -600,6 +819,10 @@ describe('round end', () => {
     expect(hasNoHidden(state.players[0])).toBe(true);
     expect(state.roundResult).toBeNull();
     expect(state.totals.p1).toBe(0);
+    const lastRoundEvents = state.events.filter(function (e) { return e.type === 'lastRound'; });
+    expect(lastRoundEvents).toHaveLength(1);
+    expect(lastRoundEvents[0].playerId).toBe('p1');
+    expect(lastRoundEvents[0].name).toBe('Anna');
 
     // P2 takes the one allowed last turn.
     ok(applyAction(state, { type: 'draw', playerId: 'p2' }, rng));
@@ -622,6 +845,11 @@ describe('round end', () => {
     const r2 = result.results[1];
     expect(r1.raw).toBe(17);
     expect(r2.raw).toBe(9);
+    // Per-card values for the animated score reveal add up to the raw sum.
+    expect(r1.cardValues).toEqual([0, 1, 1, 2, 2, 3, 3, 5]);
+    expect(r1.cardValues.reduce(function (a, b) { return a + b; }, 0)).toBe(17);
+    expect(r2.cardValues).toHaveLength(9);
+    expect(r2.cardValues.reduce(function (a, b) { return a + b; }, 0)).toBe(9);
     // Ender is not the lowest -> doubled.
     expect(r1.points).toBe(34);
     expect(r1.doubled).toBe(true);
@@ -645,6 +873,7 @@ describe('round end', () => {
     ok(applyAction(state, { type: 'discardReveal', playerId: 'p1', index: 7 }, rng));
     expect(state.finishing).toEqual({ enderId: 'p1', turnsLeft: 2 });
     expect(state.currentPlayerId).toBe('p2');
+    expect(state.events.filter(function (e) { return e.type === 'lastRound'; })).toHaveLength(1);
 
     ok(applyAction(state, { type: 'draw', playerId: 'p2' }, rng));
     ok(applyAction(state, { type: 'discardReveal', playerId: 'p2', index: 2 }, rng));
@@ -739,10 +968,11 @@ describe('round end', () => {
     ok(applyAction(state, { type: 'discardReveal', playerId: 'p2', index: 8 }, rng));
     expect(state.phase).toBe('roundEnd');
     const p2 = state.players[1];
-    // At the final reveal, cells 0,1,2 (green 5,4,2) form a HILO and are removed.
-    expect(p2.grid[0]).toBeNull();
-    expect(p2.grid[1]).toBeNull();
-    expect(p2.grid[2]).toBeNull();
+    // At the final reveal, cells 0,1,2 (green 5,4,2) form a HILO and are removed;
+    // the remaining six cards slide up into cells 0..5.
+    expect(p2.grid.slice(0, 6).every(function (card) { return card !== null; })).toBe(true);
+    expect(p2.grid.slice(6)).toEqual([null, null, null]);
+    expect(occupiedCount(p2)).toBe(6);
     // Remaining cells 3..8 each had value 1 -> raw 6 instead of 17.
     const r2 = state.roundResult!.results[1];
     expect(r2.raw).toBe(6);

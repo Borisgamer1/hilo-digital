@@ -89,6 +89,7 @@ export function giveTurn(state: GameState, playerId: string): void {
   state.phase = 'playing';
   state.currentPlayerId = playerId;
   state.pending = null;
+  state.pendingHilo = null;
   state.finishing = null;
   state.starterId = playerId;
 }

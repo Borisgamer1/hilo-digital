@@ -10,6 +10,7 @@ import {
 import {
   GameEvent,
   GameState,
+  HiloDirection,
   RoundPlayerResult,
   RoundResult,
 } from '../shared/engine';
@@ -27,6 +28,8 @@ import {
   iconSvg,
 } from '../shared/cardMarkup';
 import { HostHandle, HostStatus, createHost } from './host';
+import { createSfx, SfxName, SfxPlayer } from '../shared/sfx';
+import { createNarrator, NarrationOptions, Narrator, NarratorKey } from '../shared/narrator';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -98,7 +101,6 @@ function joinNames(names: string[]): string {
 const stage = byId('stage');
 const brandEl = byId('brand');
 const topbarCenter = byId('topbarCenter');
-const joinChip = byId('joinChip') as HTMLButtonElement;
 const soundBtn = byId('soundBtn') as HTMLButtonElement;
 const fsBtn = byId('fsBtn') as HTMLButtonElement;
 const lobbyScreen = byId('lobbyScreen');
@@ -106,9 +108,7 @@ const lobbyLogo = byId('lobbyLogo');
 const lobbyTicket = byId('lobbyTicket');
 const rosterEl = byId('roster');
 const rosterCount = byId('rosterCount');
-const startBtn = byId('startBtn') as HTMLButtonElement;
-const startBtnLabel = byId('startBtnLabel');
-const startBtnIcon = byId('startBtnIcon');
+const lobbyHint = byId('lobbyHint');
 const gameScreen = byId('gameScreen');
 const feltLogo = byId('feltLogo');
 const seatsLayer = byId('seatsLayer');
@@ -122,11 +122,9 @@ const poolCenter = byId('poolCenter');
 const fxLayer = byId('fxLayer');
 const statusbarEl = byId('statusbar');
 const statusTextEl = byId('statusText');
-const statusUrlBtn = byId('statusUrl') as HTMLButtonElement;
-const statusActionBtn = byId('statusAction') as HTMLButtonElement;
-const statusPrimaryBtn = byId('statusPrimary') as HTMLButtonElement;
+const statusRight = byId('statusRight');
 const bannerEl = byId('banner');
-const joinOverlay = byId('joinOverlay');
+const lastRoundEl = byId('lastRound');
 const resultOverlay = byId('resultOverlay');
 const connectOverlay = byId('connectOverlay');
 const toastEl = byId('toast');
@@ -146,10 +144,10 @@ let lastEventSeq = 0;
 let tableBuilt = false;
 let tablePlayerKey = '';
 let currentResultKey = '';
-let resultDismissedKey = '';
 let resultShowTimer: any = null;
-let resultRevealDelay = 950;
-let joinOverlayOpen = false;
+let resultRevealDelay = 1000;
+let resultPlayedKey = '';
+let lastRoundTimer: any = null;
 
 let rosterSig = '';
 let bannerTimer: any = null;
@@ -159,7 +157,6 @@ let statusSig = '';
 let stageScale = 1;
 let soundOn = true;
 let audioUnlocked = false;
-let audioCtx: any = null;
 
 interface CellRefs {
   root: HTMLElement;
@@ -172,6 +169,7 @@ interface SeatRefs {
   root: HTMLElement;
   roleEl: HTMLElement;
   nameEl: HTMLElement;
+  hostEl: HTMLElement;
   totalEl: HTMLElement;
   cells: CellRefs[];
   lastTotal: number;
@@ -203,53 +201,54 @@ interface SeatDims {
 }
 
 // Positions are relative to the 1876 x 916 game area inside the felt.
-// The large pool sits at its centre (x 628..1248, y 340..576).
+// The enlarged pool (draw pile, held card, discard pile) sits in the centre:
+// x 598..1278, y 313..603. The 3x3 fields are a little smaller than before.
 function getLayout(n: number): LayoutDef {
   if (n <= 2) {
     return {
-      fs: 12.2,
-      header: 60,
-      pad: 12,
-      positions: [{ x: 150, y: 140 }, { x: 1374, y: 140 }],
+      fs: 10,
+      header: 54,
+      pad: 10,
+      positions: [{ x: 60, y: 130 }, { x: 1477, y: 130 }],
     };
   }
   if (n === 3) {
     return {
-      fs: 5.8,
-      header: 36,
+      fs: 5,
+      header: 32,
       pad: 8,
-      positions: [{ x: 220, y: 10 }, { x: 1447, y: 10 }, { x: 833, y: 577 }],
+      positions: [{ x: 70, y: 0 }, { x: 1621, y: 0 }, { x: 845, y: 613 }],
     };
   }
   if (n === 4) {
     return {
-      fs: 7.8,
-      header: 46,
-      pad: 10,
+      fs: 6.4,
+      header: 34,
+      pad: 8,
       positions: [
-        { x: 330, y: 8 }, { x: 1276, y: 8 },
-        { x: 330, y: 470 }, { x: 1276, y: 470 },
+        { x: 320, y: 0 }, { x: 1329, y: 0 },
+        { x: 320, y: 554 }, { x: 1329, y: 554 },
       ],
     };
   }
   if (n === 5) {
     return {
-      fs: 5.8,
-      header: 36,
+      fs: 5,
+      header: 32,
       pad: 8,
       positions: [
-        { x: 190, y: 0 }, { x: 833, y: 0 }, { x: 1477, y: 0 },
-        { x: 717, y: 577 }, { x: 949, y: 577 },
+        { x: 120, y: 0 }, { x: 845, y: 0 }, { x: 1570, y: 0 },
+        { x: 664, y: 613 }, { x: 1027, y: 613 },
       ],
     };
   }
   return {
-    fs: 5.8,
-    header: 36,
+    fs: 5,
+    header: 32,
     pad: 8,
     positions: [
-      { x: 190, y: 0 }, { x: 833, y: 0 }, { x: 1477, y: 0 },
-      { x: 190, y: 577 }, { x: 833, y: 577 }, { x: 1477, y: 577 },
+      { x: 120, y: 0 }, { x: 845, y: 0 }, { x: 1570, y: 0 },
+      { x: 120, y: 613 }, { x: 845, y: 613 }, { x: 1570, y: 613 },
     ],
   };
 }
@@ -368,23 +367,18 @@ function setRoomCode(code: string): void {
   roomCode = normalizeRoomCode(code);
   joinUrl = buildJoinUrl(window.location.href, roomCode, joinBase);
   renderLobbyTicket();
-  updateJoinChip();
-  if (joinOverlayOpen) renderJoinOverlay();
   if (view) renderStatusbar(view, []);
   if (host) renderDebug();
 }
 
-function updateJoinChip(): void {
-  if (!roomCode) {
-    joinChip.innerHTML = iconSvg('qr') + '<span>Beitreten</span>';
-    return;
-  }
-  joinChip.innerHTML = iconSvg('qr') + '<span>Code</span><b>' + esc(roomCode) + '</b>';
-}
+// ---------------------------------------------------------------------------
+// Sound and narrator (Web Audio cues + pre-generated German narrator clips)
+// ---------------------------------------------------------------------------
 
-// ---------------------------------------------------------------------------
-// Sound (small WebAudio cues; created only after the first user gesture)
-// ---------------------------------------------------------------------------
+const sfx: SfxPlayer = createSfx();
+const narrator: Narrator = createNarrator('audio/narrator/', function () {
+  if (soundOn) showToast('Ton: einmal auf den Fernseher tippen');
+});
 
 function loadSoundSetting(): void {
   try {
@@ -399,81 +393,28 @@ function saveSoundSetting(): void {
   } catch (e) { /* ignore */ }
 }
 
+/**
+ * Called once at boot (Tizen 4 / Chromium 56 has no autoplay lock) and again
+ * on every tap or key press (desktop browsers need one user gesture).
+ */
 function unlockAudio(): void {
   audioUnlocked = true;
-  if (!soundOn) return;
-  ensureAudio();
+  sfx.setEnabled(soundOn);
+  narrator.setEnabled(soundOn);
+  sfx.unlock();
+  narrator.unlock();
 }
 
-function ensureAudio(): any {
-  if (audioCtx) {
-    if (audioCtx.state === 'suspended') {
-      try { audioCtx.resume(); } catch (e) { /* ignore */ }
-    }
-    return audioCtx;
-  }
-  const AC = (window as any).AudioContext || (window as any).webkitAudioContext;
-  if (!AC) return null;
-  try {
-    audioCtx = new AC();
-  } catch (e) {
-    audioCtx = null;
-  }
-  return audioCtx;
-}
-
-function tone(ctx: any, freq: number, startAt: number, dur: number, type: string, vol: number): void {
-  const osc = ctx.createOscillator();
-  const gain = ctx.createGain();
-  osc.type = type;
-  osc.frequency.setValueAtTime(freq, startAt);
-  gain.gain.setValueAtTime(0.0001, startAt);
-  gain.gain.exponentialRampToValueAtTime(vol, startAt + 0.015);
-  gain.gain.exponentialRampToValueAtTime(0.0001, startAt + dur);
-  osc.connect(gain);
-  gain.connect(ctx.destination);
-  osc.start(startAt);
-  osc.stop(startAt + dur + 0.03);
-}
-
-function playSfx(kind: string): void {
+function playSfx(kind: SfxName): void {
   if (!soundOn || !audioUnlocked) return;
-  const ctx = ensureAudio();
-  if (!ctx) return;
-  try {
-    const t = ctx.currentTime + 0.01;
-    if (kind === 'click') {
-      tone(ctx, 520, t, 0.05, 'sine', 0.03);
-    } else if (kind === 'flip') {
-      tone(ctx, 660, t, 0.07, 'triangle', 0.035);
-      tone(ctx, 430, t + 0.045, 0.07, 'triangle', 0.028);
-    } else if (kind === 'place') {
-      tone(ctx, 190, t, 0.1, 'sine', 0.055);
-      tone(ctx, 118, t + 0.012, 0.12, 'sine', 0.045);
-    } else if (kind === 'draw') {
-      tone(ctx, 330, t, 0.05, 'triangle', 0.03);
-      tone(ctx, 420, t + 0.05, 0.06, 'triangle', 0.03);
-    } else if (kind === 'take') {
-      tone(ctx, 480, t, 0.055, 'triangle', 0.032);
-      tone(ctx, 610, t + 0.05, 0.06, 'triangle', 0.03);
-    } else if (kind === 'hilo') {
-      tone(ctx, 523.25, t, 0.12, 'triangle', 0.045);
-      tone(ctx, 659.25, t + 0.085, 0.12, 'triangle', 0.045);
-      tone(ctx, 783.99, t + 0.17, 0.16, 'triangle', 0.05);
-    } else if (kind === 'chime') {
-      tone(ctx, 392, t, 0.13, 'sine', 0.04);
-      tone(ctx, 523.25, t + 0.1, 0.13, 'sine', 0.04);
-      tone(ctx, 659.25, t + 0.2, 0.2, 'sine', 0.045);
-    } else if (kind === 'win') {
-      tone(ctx, 392, t, 0.16, 'triangle', 0.045);
-      tone(ctx, 493.88, t + 0.11, 0.16, 'triangle', 0.045);
-      tone(ctx, 587.33, t + 0.22, 0.16, 'triangle', 0.05);
-      tone(ctx, 783.99, t + 0.33, 0.34, 'triangle', 0.055);
-    } else if (kind === 'warn') {
-      tone(ctx, 220, t, 0.1, 'sine', 0.035);
-      tone(ctx, 185, t + 0.09, 0.12, 'sine', 0.035);
-    }
-  } catch (e) { /* audio is optional */ }
+  sfx.setEnabled(true);
+  sfx.play(kind);
+}
+
+function say(key: NarratorKey, opts?: NarrationOptions): void {
+  if (!soundOn || !audioUnlocked) return;
+  narrator.setEnabled(true);
+  narrator.speak(key, opts);
 }
 
 function updateSoundButton(): void {
@@ -522,15 +463,16 @@ function showToast(message: string): void {
   }, 2600);
 }
 
-function showBanner(title: string, sub?: string): void {
+function showBanner(title: string, sub?: string, ms?: number): void {
   bannerEl.innerHTML =
     '<div class="banner-title">' + esc(title) + '</div>' +
     (sub ? '<div class="banner-sub">' + esc(sub) + '</div>' : '');
   bannerEl.classList.add('is-visible');
   if (bannerTimer) clearTimeout(bannerTimer);
   bannerTimer = setTimeout(function () {
+    bannerTimer = null;
     bannerEl.classList.remove('is-visible');
-  }, 1900);
+  }, ms || 2200);
 }
 
 function hideBanner(): void {
@@ -539,6 +481,36 @@ function hideBanner(): void {
     clearTimeout(bannerTimer);
     bannerTimer = null;
   }
+}
+
+/** Big, cinematic warning when someone revealed their last card. */
+function showLastRound(name: string): void {
+  lastRoundEl.innerHTML =
+    '<div class="lr-inner">' +
+    '<div class="lr-kicker">Achtung</div>' +
+    '<div class="lr-title">Letzte Runde!</div>' +
+    '<div class="lr-sub">' + esc(name) + ' hat die letzte Karte aufgedeckt.</div>' +
+    '<div class="lr-cta">Jeder hat noch <b>einen Zug</b></div>' +
+    '</div>';
+  showEl(lastRoundEl, true);
+  lastRoundEl.classList.remove('is-on');
+  forceReflow(lastRoundEl);
+  lastRoundEl.classList.add('is-on');
+  if (lastRoundTimer) clearTimeout(lastRoundTimer);
+  lastRoundTimer = setTimeout(function () {
+    lastRoundTimer = null;
+    lastRoundEl.classList.remove('is-on');
+    showEl(lastRoundEl, false);
+  }, 3800);
+}
+
+function hideLastRound(): void {
+  if (lastRoundTimer) {
+    clearTimeout(lastRoundTimer);
+    lastRoundTimer = null;
+  }
+  lastRoundEl.classList.remove('is-on');
+  showEl(lastRoundEl, false);
 }
 
 // ---------------------------------------------------------------------------
@@ -566,15 +538,16 @@ function renderLobby(v: GameView, newEvents: GameEvent[]): void {
           '</div>';
       } else {
         const offline = !p.connected;
-        const cls = 'roster-seat is-filled' + (offline ? ' is-offline' : '') + (joinedNow[p.id] ? ' is-enter' : '');
+        const isHost = slot === 0;
+        const cls = 'roster-seat is-filled' + (offline ? ' is-offline' : '') + (isHost ? ' is-host' : '') + (joinedNow[p.id] ? ' is-enter' : '');
         html +=
           '<div class="' + cls + '" data-roster-player="' + esc(p.id) + '">' +
           '<span class="seat-num">' + String(slot + 1) + '</span>' +
           '<div class="roster-info">' +
           '<div class="roster-name">' + esc(p.name) + '</div>' +
-          '<div class="roster-state">' + (offline ? 'Offline' : 'Bereit') + '</div>' +
+          '<div class="roster-state">' + (offline ? 'Offline' : (isHost ? 'Host · startet am Handy' : 'Bereit')) + '</div>' +
           '</div>' +
-          (offline ? '<button class="roster-remove" type="button" data-host="remove-player" data-player="' + esc(p.id) + '">Entfernen</button>' : '') +
+          (isHost ? '<span class="roster-badge">' + iconSvg('crown') + 'Host</span>' : '') +
           '</div>';
       }
     }
@@ -583,10 +556,18 @@ function renderLobby(v: GameView, newEvents: GameEvent[]): void {
 
   setText(rosterCount, String(v.players.length) + ' / 6');
 
-  startBtn.disabled = !v.canStart;
-  if (v.canStart) setText(startBtnLabel, 'Spiel starten');
-  else if (v.players.length < 2) setText(startBtnLabel, 'Warte auf Mitspieler');
-  else setText(startBtnLabel, 'Warte auf Verbindung');
+  const host = findPlayer(v, v.hostId);
+  let hint = '';
+  if (!host) {
+    hint = 'Der erste Spieler, der beitritt, ist Host und startet das Spiel am Handy.';
+  } else if (v.players.length < 2) {
+    hint = host.name + ' ist Host. Es fehlt noch mindestens ein Spieler.';
+  } else if (!v.canStart) {
+    hint = 'Wartet auf ' + host.name + ' (Host) – er startet am Handy, sobald alle verbunden sind.';
+  } else {
+    hint = host.name + ' ist Host und startet das Spiel am Handy.';
+  }
+  if (lobbyHint.textContent !== hint) lobbyHint.textContent = hint;
 }
 
 // ---------------------------------------------------------------------------
@@ -595,7 +576,7 @@ function renderLobby(v: GameView, newEvents: GameEvent[]): void {
 
 function buildSeat(p: PlayerView, layout: LayoutDef, dims: SeatDims, pos: { x: number; y: number }): SeatRefs {
   const el = document.createElement('div');
-  el.className = 'seat' + (layout.fs < 6.5 ? ' is-compact' : '');
+  el.className = 'seat' + (layout.fs < 6.5 ? ' is-compact' : '') + (layout.fs <= 5.5 ? ' is-tiny' : '');
   el.setAttribute('data-player-id', p.id);
   el.style.left = String(pos.x) + 'px';
   el.style.top = String(pos.y) + 'px';
@@ -611,7 +592,7 @@ function buildSeat(p: PlayerView, layout: LayoutDef, dims: SeatDims, pos: { x: n
     } else if (cell.state === 'open' && cell.card) {
       cellsHtml +=
         '<div class="cell" data-cell="' + String(i) + '">' +
-        '<div class="card is-faceup">' + cardInnerHtml(cell.card) + '</div>' +
+        '<div class="card is-faceup" data-card-id="' + esc(cell.card.id) + '">' + cardInnerHtml(cell.card) + '</div>' +
         '</div>';
     } else {
       cellsHtml +=
@@ -624,6 +605,7 @@ function buildSeat(p: PlayerView, layout: LayoutDef, dims: SeatDims, pos: { x: n
   el.innerHTML =
     '<div class="seat-head" style="height:' + String(layout.header) + 'px">' +
     '<div class="seat-who">' +
+    '<span class="seat-host" hidden>Host</span>' +
     '<span class="seat-name"></span>' +
     '<span class="seat-role"></span>' +
     '</div>' +
@@ -650,6 +632,7 @@ function buildSeat(p: PlayerView, layout: LayoutDef, dims: SeatDims, pos: { x: n
     root: el,
     roleEl: el.querySelector('.seat-role') as HTMLElement,
     nameEl: el.querySelector('.seat-name') as HTMLElement,
+    hostEl: el.querySelector('.seat-host') as HTMLElement,
     totalEl: el.querySelector('.seat-total') as HTMLElement,
     cells: cellRefs,
     lastTotal: p.total,
@@ -754,19 +737,15 @@ function buildCellTimings(events: GameEvent[]): TimingMap {
   return map;
 }
 
-function syncCell(ref: CellRefs, cell: CellView | undefined, initial: boolean, timing?: CellTiming): void {
+function syncCell(ref: CellRefs, cell: CellView | undefined, initial: boolean, timing?: CellTiming, suppressSwap?: boolean): void {
   const state = cell && cell.state ? cell.state : 'empty';
   if (state === 'empty') {
-    if (ref.state !== 'empty') {
-      ref.root.classList.add('is-empty');
-      const fading = ref.cardEl;
-      if (fading) {
-        setTimeout(function () {
-          if (ref.cardEl === fading && ref.state === 'empty') fading.classList.add('is-cleared');
-        }, 560);
-      }
-    } else if (initial) {
-      ref.root.classList.add('is-empty');
+    // No placeholder boxes: empty cells are simply invisible. The card that
+    // left the cell flies to the discard pile as a ghost (see runActionAnimations).
+    ref.root.classList.add('is-empty');
+    if (ref.cardEl) {
+      ref.cardEl.remove();
+      ref.cardEl = null;
     }
     ref.state = 'empty';
     ref.cardId = null;
@@ -781,7 +760,14 @@ function syncCell(ref: CellRefs, cell: CellView | undefined, initial: boolean, t
     ref.root.innerHTML = '<div class="card">' + cardInnerHtml(cardObj) + '</div>';
     const newCard = ref.root.querySelector('.card') as HTMLElement;
     ref.cardEl = newCard;
-    if (state === 'open') newCard.classList.add('is-faceup');
+    if (cardId) newCard.setAttribute('data-card-id', cardId);
+    if (state === 'open') {
+      newCard.classList.add('is-faceup');
+      if (!initial) {
+        newCard.classList.add('is-dealing');
+        setTimeout(function () { newCard.classList.remove('is-dealing'); }, 720);
+      }
+    }
     ref.state = state;
     ref.cardId = cardId;
     return;
@@ -795,6 +781,7 @@ function syncCell(ref: CellRefs, cell: CellView | undefined, initial: boolean, t
       // Reveal in place: swap in the front face and let the slow 3D flip run.
       const flipDelay = timing && timing.flip ? timing.flip : 0;
       cardEl.innerHTML = cardInnerHtml(cardObj);
+      cardEl.setAttribute('data-card-id', cardObj.id);
       cardEl.style.setProperty('--flip-delay', String(flipDelay) + 'ms');
       cardEl.style.setProperty('--reveal-delay', String(flipDelay) + 'ms');
       forceReflow(cardEl);
@@ -815,10 +802,12 @@ function syncCell(ref: CellRefs, cell: CellView | undefined, initial: boolean, t
         cardEl.style.removeProperty('--reveal-delay');
       }
     } else if (cardId !== ref.cardId) {
-      // A different card landed on this cell (swap).
+      // A different card landed on this cell (swap, or a HILO slide which is
+      // animated separately from cell rect to cell rect).
       cardEl.innerHTML = cardInnerHtml(cardObj);
+      if (cardId) cardEl.setAttribute('data-card-id', cardId);
       cardEl.classList.add('is-faceup');
-      if (!initial) {
+      if (!initial && !suppressSwap) {
         const swapDelay = timing && timing.swap ? timing.swap : 0;
         cardEl.style.setProperty('--swap-delay', String(swapDelay) + 'ms');
         cardEl.classList.remove('is-swapping');
@@ -834,6 +823,7 @@ function syncCell(ref: CellRefs, cell: CellView | undefined, initial: boolean, t
     }
   } else if (state === 'hidden' && ref.state !== 'hidden') {
     cardEl.innerHTML = cardInnerHtml(null);
+    cardEl.removeAttribute('data-card-id');
     cardEl.classList.remove('is-faceup');
     cardEl.style.removeProperty('--flip-delay');
     cardEl.style.removeProperty('--reveal-delay');
@@ -843,8 +833,9 @@ function syncCell(ref: CellRefs, cell: CellView | undefined, initial: boolean, t
   ref.cardId = cardId;
 }
 
-function syncSeat(p: PlayerView, refs: SeatRefs, v: GameView, initial: boolean, timings?: { [cell: number]: CellTiming }): void {
+function syncSeat(p: PlayerView, refs: SeatRefs, v: GameView, initial: boolean, timings?: { [cell: number]: CellTiming }, suppressSwap?: boolean): void {
   if (refs.nameEl.textContent !== p.name) refs.nameEl.textContent = p.name;
+  showEl(refs.hostEl, p.id === v.hostId);
 
   const active =
     (v.phase === 'playing' && p.isCurrent) ||
@@ -854,11 +845,18 @@ function syncSeat(p: PlayerView, refs: SeatRefs, v: GameView, initial: boolean, 
   if (!p.connected) refs.root.classList.add('is-offline');
   else refs.root.classList.remove('is-offline');
 
+  const hiloChoice = !!(v.pendingHilo && v.pendingHilo.playerId === p.id);
+  if (hiloChoice) refs.root.classList.add('is-hilo-pending');
+  else refs.root.classList.remove('is-hilo-pending');
+
   let role = '';
   let roleCls = '';
   if (!p.connected) {
     role = 'Offline';
     roleCls = 'is-warn';
+  } else if (hiloChoice) {
+    role = 'HiLo wählt';
+    roleCls = 'is-live';
   } else if (v.phase === 'reveal2') {
     if (p.initialRevealed < 2) {
       role = 'Deckt auf';
@@ -866,8 +864,13 @@ function syncSeat(p: PlayerView, refs: SeatRefs, v: GameView, initial: boolean, 
     }
   } else if (v.phase === 'playing') {
     if (p.isCurrent) {
-      role = v.finishing ? 'Letzter Zug' : 'Am Zug';
-      roleCls = 'is-live';
+      if (v.finishing) {
+        role = 'Letzter Zug';
+        roleCls = 'is-warn';
+      } else {
+        role = 'Am Zug';
+        roleCls = 'is-live';
+      }
     } else if (p.isEnder) {
       role = 'Rundenende';
       roleCls = 'is-warn';
@@ -887,9 +890,13 @@ function syncSeat(p: PlayerView, refs: SeatRefs, v: GameView, initial: boolean, 
     }
   }
 
+  const hiloCells = hiloChoice && v.pendingHilo ? v.pendingHilo.cells : null;
   let i = 0;
   for (i = 0; i < 9; i++) {
-    syncCell(refs.cells[i], p.grid[i], initial, timings ? timings[i] : undefined);
+    const hi = !!hiloCells && hiloCells.indexOf(i) >= 0;
+    if (hi) refs.cells[i].root.classList.add('is-hilo-line');
+    else refs.cells[i].root.classList.remove('is-hilo-line');
+    syncCell(refs.cells[i], p.grid[i], initial, timings ? timings[i] : undefined, suppressSwap);
   }
 }
 
@@ -899,7 +906,7 @@ function syncPool(v: GameView, initial: boolean): void {
   const prevCenterKey = poolRefs.centerKey;
   let oldPendingRect: RectBox | null = null;
   if (prevCenterKey.indexOf('pending|') === 0) {
-    const oldCardEl = poolCenter.querySelector('.card') as HTMLElement | null;
+    const oldCardEl = poolCenter.querySelector('.pool-hold .card') as HTMLElement | null;
     oldPendingRect = oldCardEl ? rectInGame(oldCardEl) : null;
   }
 
@@ -941,20 +948,28 @@ function syncPool(v: GameView, initial: boolean): void {
   }
 
   const pending = v.pending;
+  const ph = v.pendingHilo;
   let centerKey = '';
   let centerHtml = '';
   if (pending) {
     const name = playerName(v, pending.playerId);
-    const showCard = pending.card ? pending.card : null;
-    centerKey = 'pending|' + pending.playerId + '|' + pending.source + '|' + (showCard ? showCard.id : 'back');
+    // The held card is public and shown large in the middle of the table.
+    centerKey = 'pending|' + pending.playerId + '|' + pending.source + '|' + pending.card.id;
     centerHtml =
-      '<div class="card' + (showCard ? ' is-faceup' : '') + '">' + cardInnerHtml(showCard) + '</div>' +
-      '<div class="pool-center-text">' + esc(name) + (pending.source === 'draw' ? ' zieht' : ' nimmt von der Ablage') + '</div>';
+      '<div class="pool-hold"><div class="card is-faceup">' + cardInnerHtml(pending.card) + '</div></div>' +
+      '<div class="pool-center-text"><b>' + esc(name) + '</b> ' + (pending.source === 'draw' ? 'zieht' : 'nimmt von der Ablage') + '</div>';
+  } else if (ph) {
+    const name = playerName(v, ph.playerId);
+    centerKey = 'hilochoice|' + ph.playerId + '|' + ph.cells.join(',');
+    centerHtml =
+      '<div class="pool-hilo-badge">HILO</div>' +
+      '<div class="pool-center-text"><b>' + esc(name) + '</b> wählt die Richtung am Handy</div>';
   } else {
     let label = '';
     if (v.phase === 'reveal2') label = 'Startkarten';
     else if (v.phase === 'roundEnd') label = 'Gewertet';
     else if (v.phase === 'gameOver') label = 'Beendet';
+    else if (v.phase === 'playing' && v.currentPlayerId) label = playerName(v, v.currentPlayerId) + ' am Zug';
     centerKey = 'idle|' + v.phase + '|' + (v.currentPlayerId || '') + '|' + label;
     centerHtml = label ? '<div class="pool-idle-label">' + esc(label) + '</div>' : '';
   }
@@ -962,9 +977,11 @@ function syncPool(v: GameView, initial: boolean): void {
     poolRefs.centerKey = centerKey;
     if (pending) poolCenter.classList.add('is-pending');
     else poolCenter.classList.remove('is-pending');
+    if (ph) poolCenter.classList.add('is-hilo-choice');
+    else poolCenter.classList.remove('is-hilo-choice');
     poolCenter.innerHTML = centerHtml;
     if (pending) {
-      const cardEl = poolCenter.querySelector('.card') as HTMLElement | null;
+      const cardEl = poolCenter.querySelector('.pool-hold .card') as HTMLElement | null;
       const from = rectInGame(pending.source === 'discard' ? poolRefs.discardTop : poolRefs.drawTop);
       const to = cardEl ? rectInGame(cardEl) : null;
       poolRefs.pendingCardRect = to || oldPendingRect;
@@ -1006,11 +1023,17 @@ function ensureTable(v: GameView, newEvents: GameEvent[]): void {
 
 function syncTable(v: GameView, newEvents: GameEvent[]): void {
   const timings = buildCellTimings(newEvents);
+  const hiloPids: { [pid: string]: boolean } = {};
+  let h = 0;
+  for (h = 0; h < newEvents.length; h++) {
+    const he = newEvents[h];
+    if ((he.type === 'hilo' || he.type === 'hiloPending') && he.playerId) hiloPids[he.playerId] = true;
+  }
   let i = 0;
   for (i = 0; i < v.players.length; i++) {
     const p = v.players[i];
     const refs = seatEls[p.id];
-    if (refs) syncSeat(p, refs, v, false, timings[p.id]);
+    if (refs) syncSeat(p, refs, v, false, timings[p.id], !!hiloPids[p.id]);
   }
   syncPool(v, false);
 }
@@ -1039,7 +1062,7 @@ function rectInGame(el: HTMLElement | null): RectBox | null {
   };
 }
 
-function animateFlight(el: HTMLElement, from: RectBox, to: RectBox, opts: { duration?: number; delay?: number; arc?: number; rot?: number }): void {
+function animateFlight(el: HTMLElement, from: RectBox, to: RectBox, opts: { duration?: number; delay?: number; arc?: number; rot?: number; fill?: string }): void {
   if (!motionOk() || !el || !(el as any).animate) return;
   const dx = from.x + from.w / 2 - (to.x + to.w / 2);
   const dy = from.y + from.h / 2 - (to.y + to.h / 2);
@@ -1052,12 +1075,18 @@ function animateFlight(el: HTMLElement, from: RectBox, to: RectBox, opts: { dura
     { transform: 'translate(' + (dx * 0.46) + 'px,' + (dy * 0.46 + arc) + 'px) rotate(' + (rot * 0.42) + 'deg) scale(' + midScale.toFixed(3) + ')', opacity: 1, offset: 0.52 },
     { transform: 'translate(0px,0px) rotate(0deg) scale(1)', opacity: 1 },
   ];
-  (el as any).animate(kf, {
+  const anim = (el as any).animate(kf, {
     duration: opts.duration || 700,
     delay: opts.delay || 0,
     easing: EASE,
-    fill: 'none',
+    fill: opts.fill || 'none',
   });
+  if (anim && anim.finished && anim.finished.then) {
+    const cancel = function (): void {
+      try { if (anim.cancel) anim.cancel(); } catch (e) { /* ignore */ }
+    };
+    anim.finished.then(cancel, cancel);
+  }
 }
 
 function spawnGhost(card: Card | null, from: RectBox, to: RectBox, opts: { delay?: number; duration?: number; rot?: number; spin?: number; faceUp?: boolean; flip?: boolean; arc?: number }): void {
@@ -1134,6 +1163,7 @@ function pulsePile(pileEl: HTMLElement, cls: string, ms: number, delayMs?: numbe
 
 function runActionAnimations(events: GameEvent[]): void {
   if (!tableBuilt || !motionOk()) return;
+  const hiloWaveDelays: { [pid: string]: number } = {};
   let i = 0;
   for (i = 0; i < events.length; i++) {
     const ev = events[i];
@@ -1194,28 +1224,59 @@ function runActionAnimations(events: GameEvent[]): void {
       refs.root.classList.remove('is-hilo');
       forceReflow(refs.root);
       refs.root.classList.add('is-hilo');
-      setTimeout(function () { refs.root.classList.remove('is-hilo'); }, 1600);
+      (function (seatEl: HTMLElement) {
+        setTimeout(function () { seatEl.classList.remove('is-hilo'); }, 1900);
+      })(refs.root);
       const to = poolRefs ? rectInGame(poolRefs.discardTop) : null;
+      const waveDelay = hiloWaveDelays[pid] || 0;
+      // Cards that stay slide together into their new cells (no gaps, no placeholders).
+      if (ev.moves && ev.moves.length > 0) {
+        let m = 0;
+        for (m = 0; m < ev.moves.length; m++) {
+          const mv = ev.moves[m];
+          const fromCell = refs.cells[mv.from];
+          const toCell = refs.cells[mv.to];
+          const from = fromCell ? rectInGame(fromCell.root) : null;
+          const destCard = toCell ? toCell.cardEl : null;
+          const toRect = destCard ? rectInGame(destCard) : (toCell ? rectInGame(toCell.root) : null);
+          if (!from || !toRect) continue;
+          const up = mv.to < mv.from;
+          const delay = waveDelay + 240 + m * 26;
+          if (destCard && destCard.getAttribute('data-card-id') === mv.card.id) {
+            animateFlight(destCard, from, toRect, {
+              duration: 580,
+              delay: delay,
+              arc: up ? -46 : 30,
+              rot: up ? -3 : 3,
+              fill: 'both',
+            });
+          } else {
+            spawnGhost(mv.card, from, toRect, { faceUp: true, duration: 580, arc: up ? -46 : 30, delay: delay });
+          }
+        }
+      }
+      const dir: HiloDirection = ev.direction === 'left' ? 'left' : 'up';
       let lastLand = 0;
       let k = 0;
       for (k = 0; k < ev.cells.length; k++) {
         const cellRef = refs.cells[ev.cells[k]];
-        const from = cellRef ? rectInGame(cellRef.cardEl || cellRef.root) : null;
+        const from = cellRef ? rectInGame(cellRef.root) : null;
         const card = ev.cards && ev.cards[k] ? ev.cards[k] : null;
-        const delay = 130 + k * 130;
+        const delay = waveDelay + 70 + k * 105;
         if (from && to) {
           spawnGhost(card, from, to, {
             faceUp: !!card,
             duration: 800,
             arc: -118,
-            rot: k % 2 === 0 ? -7 : 7,
-            spin: k % 2 === 0 ? 26 : -26,
+            rot: dir === 'left' ? (k % 2 === 0 ? 9 : -5) : (k % 2 === 0 ? -7 : 7),
+            spin: dir === 'left' ? 20 : (k % 2 === 0 ? 26 : -26),
             delay: delay,
           });
         }
-        lastLand = delay + 720;
+        lastLand = Math.max(lastLand, delay + 740);
       }
       if (to) pulsePile(discardPile, 'is-landed', 580, lastLand);
+      hiloWaveDelays[pid] = waveDelay + 660;
     }
   }
 }
@@ -1238,10 +1299,11 @@ function defaultStatus(v: GameView): string {
   if (v.phase === 'playing') {
     const cur = findPlayer(v, v.currentPlayerId);
     if (!cur) return '';
+    if (v.pendingHilo) return cur.name + ' wählt die HiLo-Richtung am Handy';
     if (!cur.connected) return cur.name + ' offline';
     if (v.pending) {
-      if (v.pending.source === 'draw') return cur.name + ' zieht';
-      return cur.name + ' nimmt von der Ablage';
+      if (v.pending.source === 'draw') return cur.name + ' zieht · ' + cardName(v.pending.card);
+      return cur.name + ' nimmt von der Ablage · ' + cardName(v.pending.card);
     }
     return cur.name + ' ist am Zug';
   }
@@ -1255,18 +1317,21 @@ function eventStatus(ev: GameEvent, v: GameView): string {
   if (ev.type === 'remove') return name + ' geht';
   if (ev.type === 'disconnect') return name + ' offline';
   if (ev.type === 'reconnect') return name + ' ist zurück';
-  if (ev.type === 'start' || ev.type === 'nextRound') return 'Runde ' + String(v.roundNumber);
-  if (ev.type === 'newGame') return 'Neues Spiel';
+  if (ev.type === 'start' || ev.type === 'nextRound') return 'Runde ' + String(v.roundNumber) + ' · Startkarten aufdecken';
+  if (ev.type === 'newGame') return 'Neues Spiel · Startkarten aufdecken';
   if (ev.type === 'initialReveal') return '';
   if (ev.type === 'playStart') return name + ' beginnt';
   if (ev.type === 'draw') return name + ' zieht';
   if (ev.type === 'takeDiscard') return name + ' nimmt ' + (ev.card ? cardName(ev.card) : 'von der Ablage');
   if (ev.type === 'swap') return name + ' tauscht';
   if (ev.type === 'discardReveal') return name + ' deckt auf';
+  if (ev.type === 'hiloPending') return 'HILO · ' + name + ' wählt die Richtung';
   if (ev.type === 'hilo') {
     const n = ev.cards ? ev.cards.length : (ev.cells ? ev.cells.length : 3);
-    return 'HILO · ' + name + ' räumt ' + String(n) + ' ab';
+    const dirTxt = ev.direction === 'left' ? 'seitlich' : 'nach oben';
+    return 'HILO · ' + name + ' räumt ' + String(n) + ' ab · ' + dirTxt + ' geschoben';
   }
+  if (ev.type === 'lastRound') return 'Letzte Runde · ' + name + ' hat die letzte Karte aufgedeckt · jeder hat noch einen Zug';
   if (ev.type === 'roundEnd') return 'Runde ' + String(v.roundNumber) + ' gewertet';
   if (ev.type === 'auto') return 'Offline-Zug für ' + name;
   return '';
@@ -1284,83 +1349,12 @@ function renderStatusbar(v: GameView, newEvents: GameEvent[]): void {
     statusTextEl.textContent = text;
   }
 
-  const urlHtml = iconSvg('qr') + '<span>Code</span><b>' + esc(v.roomCode) + '</b>';
-  if (statusUrlBtn.innerHTML !== urlHtml) statusUrlBtn.innerHTML = urlHtml;
-  statusUrlBtn.setAttribute('aria-label', 'Beitritt anzeigen: Code ' + v.roomCode);
-
-  let actionLabel = '';
-  let actionHost = '';
-  let primaryLabel = '';
-  let primaryHost = '';
-  let primaryPlayer = '';
-
-  const resultVisible = (v.phase === 'roundEnd' || v.phase === 'gameOver') && resultKey(v) !== resultDismissedKey;
-  if ((v.phase === 'roundEnd' || v.phase === 'gameOver') && !resultVisible) {
-    actionLabel = 'Wertung anzeigen';
-    actionHost = 'show-result';
-    primaryLabel = v.phase === 'roundEnd' ? 'Nächste Runde' : 'Neues Spiel';
-    primaryHost = v.phase === 'roundEnd' ? 'next-round' : 'new-game';
-  } else if (v.phase === 'reveal2') {
-    let j = 0;
-    for (j = 0; j < v.players.length; j++) {
-      const p = v.players[j];
-      if (!p.connected && p.initialRevealed < 2) {
-        primaryLabel = 'Für ' + p.name + ' aufdecken';
-        primaryHost = 'auto-reveal';
-        primaryPlayer = p.id;
-        break;
-      }
-    }
-  } else if (v.phase === 'playing' && v.currentPlayerId) {
-    const cur = findPlayer(v, v.currentPlayerId);
-    if (cur && !cur.connected) {
-      primaryLabel = 'Zug für ' + cur.name;
-      primaryHost = 'auto-play';
-    }
-  }
-
-  if (actionLabel) {
-    statusActionBtn.textContent = actionLabel;
-    statusActionBtn.setAttribute('data-host', actionHost);
-    showEl(statusActionBtn, true);
-  } else {
-    showEl(statusActionBtn, false);
-  }
-  if (primaryLabel) {
-    statusPrimaryBtn.textContent = primaryLabel;
-    statusPrimaryBtn.setAttribute('data-host', primaryHost);
-    if (primaryPlayer) statusPrimaryBtn.setAttribute('data-player', primaryPlayer);
-    else statusPrimaryBtn.removeAttribute('data-player');
-    showEl(statusPrimaryBtn, true);
-  } else {
-    showEl(statusPrimaryBtn, false);
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Join overlay
-// ---------------------------------------------------------------------------
-
-function renderJoinOverlay(): void {
-  joinOverlay.innerHTML =
-    '<div class="join-modal">' +
-    '<button class="overlay-close" type="button" data-host="close-join" aria-label="Beitritt schließen">' + iconSvg('x') + '</button>' +
-    '<div class="join-ticket join-overlay-ticket">' + ticketInnerHtml() + '</div>' +
-    '</div>';
-}
-
-function openJoinOverlay(): void {
-  if (!roomCode) return;
-  joinOverlayOpen = true;
-  renderJoinOverlay();
-  showEl(joinOverlay, true);
-  const closeBtn = joinOverlay.querySelector('[data-host="close-join"]') as HTMLElement | null;
-  if (closeBtn) closeBtn.focus();
-}
-
-function closeJoinOverlay(): void {
-  joinOverlayOpen = false;
-  showEl(joinOverlay, false);
+  const host = findPlayer(v, v.hostId);
+  const hostName = host ? host.name : '';
+  const rightHtml =
+    '<span class="status-code">' + iconSvg('qr') + '<span>Code</span><b>' + esc(v.roomCode) + '</b></span>' +
+    (hostName ? '<span class="status-host">Host <b>' + esc(hostName) + '</b> · steuert am Handy</span>' : '');
+  if (statusRight.innerHTML !== rightHtml) statusRight.innerHTML = rightHtml;
 }
 
 // ---------------------------------------------------------------------------
@@ -1371,40 +1365,94 @@ function resultKey(v: GameView): string {
   return v.phase + ':' + String(v.roundNumber);
 }
 
+let resultAnimTimers: any[] = [];
+
+function clearResultAnimations(): void {
+  let i = 0;
+  for (i = 0; i < resultAnimTimers.length; i++) {
+    clearTimeout(resultAnimTimers[i]);
+    clearInterval(resultAnimTimers[i]);
+  }
+  resultAnimTimers = [];
+}
+
+function afterAnim(ms: number, fn: () => void): void {
+  const id: any = setTimeout(function () {
+    const idx = resultAnimTimers.indexOf(id);
+    if (idx >= 0) resultAnimTimers.splice(idx, 1);
+    fn();
+  }, ms);
+  resultAnimTimers.push(id);
+}
+
+function countNumber(el: HTMLElement | null, from: number, to: number, ms: number, delay: number, signed: boolean): void {
+  afterAnim(delay, function () {
+    let start: number | null = null;
+    const id: any = setInterval(function () {
+      const now = Date.now();
+      if (start === null) start = now;
+      const p = Math.min(1, (now - start) / ms);
+      const val = Math.round(from + (to - from) * p);
+      if (el) el.textContent = signed ? formatSigned(val) : String(val);
+      if (p >= 1) {
+        clearInterval(id);
+        const idx = resultAnimTimers.indexOf(id);
+        if (idx >= 0) resultAnimTimers.splice(idx, 1);
+        if (el) el.textContent = signed ? formatSigned(to) : String(to);
+      }
+    }, 34);
+    resultAnimTimers.push(id);
+  });
+}
+
 function buildRoundResultHtml(v: GameView): string {
   const res = v.roundResult as RoundResult;
+  const ender = findPlayer(v, res.enderId);
+  const host = findPlayer(v, v.hostId);
   let rows = '';
   let i = 0;
   for (i = 0; i < res.results.length; i++) {
     const r = res.results[i];
     const p = findPlayer(v, r.playerId);
     const isEnder = r.playerId === res.enderId;
-    const ptsCls = 'result-points' + (r.doubled ? ' is-doubled' : '') + (r.points < 0 ? ' is-neg' : '');
+    let chips = '';
+    const values = r.cardValues || [];
+    let c = 0;
+    for (c = 0; c < values.length; c++) {
+      const vv = values[c];
+      chips += '<span class="score-chip' + (vv < 0 ? ' is-neg' : '') + '">' + esc(formatSigned(vv)) + '</span>';
+    }
+    if (chips === '') chips = '<span class="score-chip is-zero">leer</span>';
+    const rowDelay = 120 + i * 300;
+    const totalVal = res.totals[r.playerId];
     rows +=
-      '<tr class="' + (isEnder ? 'is-ender' : '') + '">' +
-      '<td><div class="result-name">' + esc(p ? p.name : r.playerId) +
+      '<div class="score-row' + (isEnder ? ' is-ender' : '') + (r.doubled ? ' is-doubled' : '') + '"' +
+      ' data-raw="' + String(r.raw) + '" data-points="' + String(r.points) + '" data-cards="' + String(values.length) + '"' +
+      ' data-doubled="' + (r.doubled ? '1' : '0') + '" data-total="' + esc(String(totalVal)) + '"' +
+      ' style="animation-delay:' + String(rowDelay) + 'ms">' +
+      '<div class="score-who">' +
+      '<span class="score-name">' + esc(p ? p.name : r.playerId) + '</span>' +
       (isEnder ? '<span class="tag">Rundenende</span>' : '') +
-      (r.doubled ? '<span class="tag">×2</span>' : '') +
-      '</div></td>' +
-      '<td><div class="result-raw">' + esc(formatSigned(r.raw)) + '</div></td>' +
-      '<td class="num"><span class="' + ptsCls + '">' + esc(formatSigned(r.points)) + '</span></td>' +
-      '<td class="num"><span class="result-total">' + esc(String(res.totals[r.playerId])) + '</span></td>' +
-      '</tr>';
+      '<span class="score-raw-wrap">Karten <b class="score-raw">' + esc(formatSigned(r.raw)) + '</b></span>' +
+      '</div>' +
+      '<div class="score-cards" aria-hidden="true">' + chips + '</div>' +
+      '<div class="score-points-wrap">' +
+      '<span class="score-mult' + (r.doubled ? '' : ' is-off') + '">×2</span>' +
+      '<span class="score-points' + (r.points < 0 ? ' is-neg' : '') + '">' + esc(formatSigned(r.points)) + '</span>' +
+      '</div>' +
+      '<div class="score-total-wrap"><span class="score-total-label">Gesamt</span><span class="score-total">' + esc(String(totalVal)) + '</span></div>' +
+      '</div>';
   }
   return (
-    '<div class="result-modal">' +
+    '<div class="result-modal is-round">' +
     '<div class="result-head"><div>' +
     '<div class="result-kicker">Rundenwertung</div>' +
     '<h2 class="result-title">Runde ' + String(res.roundNumber) + '</h2>' +
+    '</div><div class="result-ender-note">' +
+    (ender ? esc(ender.name) + ' hat die Runde beendet' : '') +
     '</div></div>' +
-    '<table class="result-table">' +
-    '<thead><tr><th>Spieler</th><th>Karten</th><th class="num">Runde</th><th class="num">Gesamt</th></tr></thead>' +
-    '<tbody>' + rows + '</tbody>' +
-    '</table>' +
-    '<div class="result-actions">' +
-    '<button class="btn btn-ghost btn-lg" type="button" data-host="peek-result">Tisch ansehen</button>' +
-    '<button class="btn btn-primary btn-lg" type="button" data-host="next-round">Nächste Runde' + iconSvg('arrowRight', 'btn-arrow') + '</button>' +
-    '</div>' +
+    '<div class="score-rows">' + rows + '</div>' +
+    '<div class="result-foot"><span class="result-foot-dot"></span>Weiter am Handy: <b>' + esc(host ? host.name : 'Host') + '</b> startet die nächste Runde.</div>' +
     '</div>'
   );
 }
@@ -1427,7 +1475,7 @@ function buildGameOverHtml(v: GameView): string {
     if (i > 0 && p.total !== sorted[i - 1].total) rank = i + 1;
     const isWinner = res.championIds.indexOf(p.id) >= 0;
     standings +=
-      '<div class="standing-row' + (isWinner ? ' is-winner' : '') + '">' +
+      '<div class="standing-row go-row' + (isWinner ? ' is-winner' : '') + '">' +
       '<span class="standing-rank">' + String(rank) + '.</span>' +
       '<span class="standing-name">' + esc(p.name) + (isWinner ? iconSvg('crown') : '') + '</span>' +
       '<span class="standing-pts">' + esc(String(p.total)) + '</span><span class="standing-unit">Pkt.</span>' +
@@ -1462,12 +1510,16 @@ function buildGameOverHtml(v: GameView): string {
   }
 
   const historyTitle = v.history.length > maxCols ? 'Letzte 10 Runden' : 'Runden';
+  const host = findPlayer(v, v.hostId);
+  const firstWinner = findPlayer(v, res.championIds[0]);
+  const winTotal = firstWinner ? String(firstWinner.total) : '';
 
   return (
     '<div class="result-modal is-gameover">' +
     '<div class="result-head"><div>' +
     '<div class="result-kicker">Spiel beendet</div>' +
     '<h2 class="result-title">' + iconSvg('crown') + '<span>' + title + '</span></h2>' +
+    '<div class="go-sub">' + (res.championIds.length > 1 ? 'Gleichstand an der Spitze' : 'mit ' + esc(winTotal) + ' Punkten') + '</div>' +
     '</div></div>' +
     '<div class="gameover-cols">' +
     '<div class="standings">' + standings + '</div>' +
@@ -1476,28 +1528,120 @@ function buildGameOverHtml(v: GameView): string {
     '<div class="history-scroll"><table class="history-table"><thead>' + head + '</thead><tbody>' + body + '</tbody></table></div>' +
     '</div>' +
     '</div>' +
-    '<div class="result-actions">' +
-    '<button class="btn btn-ghost btn-lg" type="button" data-host="peek-result">Tisch ansehen</button>' +
-    '<button class="btn btn-primary btn-lg" type="button" data-host="new-game">Neues Spiel' + iconSvg('arrowRight', 'btn-arrow') + '</button>' +
-    '</div>' +
+    '<div class="result-foot"><span class="result-foot-dot"></span>Neues Spiel am Handy: <b>' + esc(host ? host.name : 'Host') + '</b> startet eine neue Partie.</div>' +
     '</div>'
   );
 }
 
-function focusFirstPrimary(container: HTMLElement): void {
-  const primary = container.querySelector('.btn-primary') as HTMLElement | null;
-  if (primary) {
-    try { primary.focus(); } catch (e) { /* ignore */ }
+function animateResultOverlay(): void {
+  clearResultAnimations();
+  if (!motionOk()) return;
+  const rows = resultOverlay.querySelectorAll('.score-row');
+  let i = 0;
+  for (i = 0; i < rows.length; i++) {
+    (function (row: HTMLElement, idx: number) {
+      const rowDelay = 140 + idx * 300;
+      const raw = parseInt(row.getAttribute('data-raw') || '0', 10);
+      const points = parseInt(row.getAttribute('data-points') || '0', 10);
+      const total = row.getAttribute('data-total') || '0';
+      const doubled = row.getAttribute('data-doubled') === '1';
+      const nCards = parseInt(row.getAttribute('data-cards') || '0', 10);
+      const rawEl = row.querySelector('.score-raw') as HTMLElement | null;
+      const ptsEl = row.querySelector('.score-points') as HTMLElement | null;
+      const multEl = row.querySelector('.score-mult') as HTMLElement | null;
+      const totalEl = row.querySelector('.score-total') as HTMLElement | null;
+      const chips = row.querySelectorAll('.score-chip');
+      let c = 0;
+      for (c = 0; c < chips.length; c++) {
+        (function (ce: HTMLElement, cc: number) {
+          afterAnim(rowDelay + 240 + cc * 85, function () {
+            ce.classList.add('is-in');
+            playSfx('tick');
+          });
+        })(chips[c] as HTMLElement, c);
+      }
+      const rawStart = rowDelay + 270 + nCards * 85;
+      afterAnim(rawStart, function () {
+        if (rawEl) rawEl.textContent = '0';
+        playSfx('tick');
+      });
+      countNumber(rawEl, 0, raw, 420, rawStart + 30, true);
+      const rawEnd = rawStart + 500;
+      if (doubled) {
+        afterAnim(rawEnd, function () {
+          if (multEl) multEl.classList.add('is-on');
+          playSfx('double');
+        });
+        const ptsStart = rawEnd + 320;
+        afterAnim(ptsStart, function () {
+          if (ptsEl) {
+            ptsEl.textContent = formatSigned(raw);
+            ptsEl.classList.add('is-in');
+          }
+          playSfx('tick');
+        });
+        countNumber(ptsEl, raw, points, 380, ptsStart + 40, true);
+        afterAnim(ptsStart + 470, function () {
+          if (ptsEl) {
+            ptsEl.classList.add('is-landed');
+            forceReflow(ptsEl);
+            ptsEl.classList.add('is-pop');
+          }
+          if (totalEl) {
+            totalEl.textContent = total;
+            totalEl.classList.add('is-bumped');
+          }
+          playSfx('place');
+        });
+      } else {
+        afterAnim(rawEnd, function () {
+          if (ptsEl) {
+            ptsEl.textContent = formatSigned(points);
+            ptsEl.classList.add('is-in');
+          }
+          if (totalEl) {
+            totalEl.textContent = total;
+            totalEl.classList.add('is-bumped');
+          }
+          playSfx('tick');
+        });
+      }
+    })(rows[i] as HTMLElement, i);
+  }
+  const goRows = resultOverlay.querySelectorAll('.go-row');
+  let g = 0;
+  for (g = 0; g < goRows.length; g++) {
+    (function (gr: HTMLElement, gg: number) {
+      afterAnim(420 + gg * 140, function () {
+        gr.classList.add('is-in');
+        playSfx('tick');
+      });
+    })(goRows[g] as HTMLElement, g);
   }
 }
 
 function showResultOverlay(v: GameView): void {
   if (!v.roundResult) return;
-  resultDismissedKey = '';
+  clearResultAnimations();
   resultOverlay.innerHTML = v.phase === 'gameOver' ? buildGameOverHtml(v) : buildRoundResultHtml(v);
   showEl(resultOverlay, true);
-  if (v.phase === 'gameOver') playSfx('win');
-  focusFirstPrimary(resultOverlay);
+  if (motionOk()) {
+    const modal = resultOverlay.querySelector('.result-modal');
+    if (modal) modal.classList.add('is-anim');
+  }
+  if (v.phase === 'gameOver') {
+    const res = v.roundResult as RoundResult;
+    const names: string[] = [];
+    let i = 0;
+    for (i = 0; i < res.championIds.length; i++) names.push(playerName(v, res.championIds[i]));
+    const speech = joinNames(names) + (res.championIds.length > 1 ? ' gewinnen das Spiel!' : ' gewinnt das Spiel!');
+    playSfx('win');
+    say(res.championIds.length > 1 ? 'tie' : 'win', { speech: speech, priority: 3 });
+  } else {
+    playSfx('roundEnd');
+    say('roundend', { priority: 2 });
+  }
+  animateResultOverlay();
   renderStatusbar(v, []);
 }
 
@@ -1513,11 +1657,12 @@ function syncResultOverlay(v: GameView): void {
     const key = resultKey(v);
     if (key !== currentResultKey) {
       currentResultKey = key;
-      resultDismissedKey = '';
       clearResultTimer();
+      clearResultAnimations();
+      showEl(resultOverlay, false);
       const delay = motionOk() ? resultRevealDelay : 0;
       if (delay === 0) {
-        showResultOverlay(v);
+        showResultOverlay(view || v);
       } else {
         resultShowTimer = setTimeout(function () {
           resultShowTimer = null;
@@ -1525,37 +1670,15 @@ function syncResultOverlay(v: GameView): void {
           showResultOverlay(view);
         }, delay);
       }
-    } else if (key !== resultDismissedKey) {
-      if (!resultShowTimer) showEl(resultOverlay, true);
-    } else {
-      showEl(resultOverlay, false);
+    } else if (!resultShowTimer) {
+      showEl(resultOverlay, true);
     }
   } else {
     clearResultTimer();
+    clearResultAnimations();
     currentResultKey = '';
-    resultDismissedKey = '';
     showEl(resultOverlay, false);
   }
-}
-
-function peekResult(): void {
-  if (!view) return;
-  resultDismissedKey = resultKey(view);
-  showEl(resultOverlay, false);
-  renderStatusbar(view, []);
-  if (view.phase === 'gameOver' || view.phase === 'roundEnd') {
-    if (!statusPrimaryBtn.hasAttribute('hidden')) {
-      try { statusPrimaryBtn.focus(); } catch (e) { /* ignore */ }
-    }
-  }
-}
-
-function reopenResult(): void {
-  if (!view || !view.roundResult) return;
-  if (view.phase !== 'roundEnd' && view.phase !== 'gameOver') return;
-  clearResultTimer();
-  resultDismissedKey = '';
-  showResultOverlay(view);
 }
 
 // ---------------------------------------------------------------------------
@@ -1586,18 +1709,21 @@ function updateConnectOverlay(): void {
 // ---------------------------------------------------------------------------
 
 function processEventEffects(v: GameView, newEvents: GameEvent[], isLobby: boolean): void {
+  const hiloAnnounced: { [pid: string]: boolean } = {};
   let i = 0;
   for (i = 0; i < newEvents.length; i++) {
     const ev = newEvents[i];
     const name = ev.name || playerName(v, ev.playerId);
     if (ev.type === 'start' || ev.type === 'nextRound' || ev.type === 'newGame') {
       if (!isLobby) {
-        showBanner('Runde ' + String(v.roundNumber));
-        playSfx('chime');
+        showBanner('Runde ' + String(v.roundNumber), 'Startkarten aufdecken', 2400);
+        playSfx('deal');
+        const key: NarratorKey = ev.type === 'start' ? 'start' : (ev.type === 'newGame' ? 'newgame' : 'round');
+        say(key, { priority: 2 });
       }
     } else if (ev.type === 'playStart') {
-      showBanner(name + ' beginnt');
-      playSfx('chime');
+      showBanner(name + ' beginnt', undefined, 2000);
+      playSfx('turn');
     } else if (ev.type === 'initialReveal') {
       playSfx('flip');
     } else if (ev.type === 'draw') {
@@ -1605,24 +1731,42 @@ function processEventEffects(v: GameView, newEvents: GameEvent[], isLobby: boole
     } else if (ev.type === 'takeDiscard') {
       playSfx('take');
     } else if (ev.type === 'swap') {
-      playSfx('place');
+      playSfx('swap');
     } else if (ev.type === 'discardReveal') {
       playSfx('place');
+      playSfx('flip');
+    } else if (ev.type === 'hiloPending') {
+      showBanner('HILO!', name + ' wählt die Richtung am Handy', 5200);
+      playSfx('hiloChoice');
+      say('hilochoice', { priority: 2 });
     } else if (ev.type === 'hilo') {
-      if (!ev.final) {
+      const pid = ev.playerId || '';
+      if (!ev.final && !hiloAnnounced[pid]) {
+        hiloAnnounced[pid] = true;
         const n = ev.cards ? ev.cards.length : (ev.cells ? ev.cells.length : 3);
-        showBanner('HILO', name + ' räumt ' + String(n) + ' Karten ab');
+        const slide = ev.direction === 'left' ? 'seitlich zusammengeschoben' : 'nach oben zusammengeschoben';
+        showBanner('HILO!', name + ' räumt ' + String(n) + ' Karten ab · ' + slide, 2800);
         playSfx('hilo');
+        say('hilo', { name: name, speech: name + ' hat ein HiLo! Drei gleiche Farben!', priority: 2 });
       }
+    } else if (ev.type === 'lastRound') {
+      const lrName = name || 'Ein Spieler';
+      showLastRound(lrName);
+      playSfx('lastRound');
+      say('lastround', {
+        name: lrName,
+        speech: lrName + ' hat die letzte Karte aufgedeckt. Jeder hat noch einen Zug!',
+        priority: 3,
+      });
     } else if (ev.type === 'auto') {
-      showBanner('Offline-Zug', 'Für ' + name);
+      showBanner('Offline-Zug', 'Für ' + name, 2000);
       playSfx('warn');
     } else if (ev.type === 'disconnect') {
       playSfx('warn');
     } else if (ev.type === 'join' || ev.type === 'reconnect' || ev.type === 'remove') {
       playSfx('click');
     } else if (ev.type === 'roundEnd') {
-      playSfx('chime');
+      hideLastRound();
     }
   }
 }
@@ -1632,7 +1776,6 @@ function processEventEffects(v: GameView, newEvents: GameEvent[], isLobby: boole
 // ---------------------------------------------------------------------------
 
 function applyView(next: GameView): void {
-  const prev = view;
   view = next;
 
   let newEvents: GameEvent[] = [];
@@ -1651,10 +1794,11 @@ function applyView(next: GameView): void {
   showEl(gameScreen, !isLobby);
   showEl(feltLogo, !isLobby);
   showEl(statusbarEl, !isLobby);
-  showEl(joinChip, !isLobby);
   if (isLobby) {
     hideBanner();
+    hideLastRound();
     clearResultTimer();
+    clearResultAnimations();
     if (tableBuilt) {
       tableBuilt = false;
       tablePlayerKey = '';
@@ -1664,21 +1808,22 @@ function applyView(next: GameView): void {
       fxLayer.innerHTML = '';
     }
     currentResultKey = '';
-    resultDismissedKey = '';
     showEl(resultOverlay, false);
     renderLobby(next, newEvents);
   } else {
     ensureTable(next, newEvents);
     syncTable(next, newEvents);
     runActionAnimations(newEvents);
-    resultRevealDelay = hasHiloEvent(newEvents) ? 1750 : 950;
+    let delay = 1000;
+    if (hasHiloEvent(newEvents)) delay = 1900;
+    else if (next.phase === 'roundEnd' || next.phase === 'gameOver') delay = 1050;
+    resultRevealDelay = delay;
     syncResultOverlay(next);
   }
   renderTopbar(next);
   renderStatusbar(next, newEvents);
   processEventEffects(next, newEvents, isLobby);
   updateConnectOverlay();
-  if (prev && prev.phase === 'lobby' && !isLobby) closeJoinOverlay();
   renderDebug();
 }
 
@@ -1719,6 +1864,12 @@ function renderDebug(): void {
     getHostStatus: function () { return hostStatus; },
     host: host,
     cardHtml: cardHtml,
+    sfx: sfx,
+    narrator: narrator,
+    previewLastRound: function (name: string) { showLastRound(name || 'Anna'); },
+    getAudioState: function () {
+      return { soundOn: soundOn, unlocked: audioUnlocked, sfxUnlocked: sfx.isUnlocked(), narratorBlocked: narrator.isBlocked() };
+    },
   };
 }
 
@@ -1726,79 +1877,22 @@ function renderDebug(): void {
 // Event listeners
 // ---------------------------------------------------------------------------
 
-function closestAttr(target: any, attr: string): HTMLElement | null {
-  let node = target;
-  while (node && node !== document) {
-    if (node.getAttribute && node.hasAttribute && node.hasAttribute(attr)) return node as HTMLElement;
-    node = node.parentNode;
-  }
-  return null;
-}
-
-function handleHostAction(hostAction: string, el: HTMLElement): void {
-  if (!host) return;
-  if (hostAction === 'start') {
-    host.startGame();
-  } else if (hostAction === 'next-round') {
-    host.nextRound();
-  } else if (hostAction === 'new-game') {
-    host.newGame();
-  } else if (hostAction === 'peek-result') {
-    peekResult();
-  } else if (hostAction === 'show-result') {
-    reopenResult();
-  } else if (hostAction === 'close-join') {
-    closeJoinOverlay();
-  } else if (hostAction === 'open-join') {
-    openJoinOverlay();
-  } else if (hostAction === 'remove-player') {
-    host.removePlayer(el.getAttribute('data-player') || '');
-  } else if (hostAction === 'auto-reveal') {
-    host.autoRevealOffline(el.getAttribute('data-player') || '');
-  } else if (hostAction === 'auto-play') {
-    host.autoPlayOffline();
-  }
-}
-
 function wireEvents(): void {
-  document.addEventListener('click', function (e: any) {
+  // The TV is display-only. The only buttons are the sound and fullscreen
+  // helpers; every game control lives on the host's phone.
+  document.addEventListener('click', function () {
     unlockAudio();
-    const target = e.target;
-    if (target === joinOverlay && joinOverlayOpen) {
-      closeJoinOverlay();
-      return;
-    }
-    const hostEl = closestAttr(target, 'data-host');
-    if (hostEl) {
-      playSfx('click');
-      handleHostAction(hostEl.getAttribute('data-host') || '', hostEl);
-      return;
-    }
-    const actionEl = closestAttr(target, 'data-action');
-    if (actionEl) {
-      const action = actionEl.getAttribute('data-action') || '';
-      if (action === 'open-join') openJoinOverlay();
-    }
-  });
-
-  startBtn.addEventListener('click', function () {
-    unlockAudio();
-    playSfx('click');
-    if (host) host.startGame();
-  });
-
-  joinChip.addEventListener('click', function () {
-    unlockAudio();
-    playSfx('click');
-    openJoinOverlay();
   });
 
   soundBtn.addEventListener('click', function () {
     unlockAudio();
     soundOn = !soundOn;
     saveSoundSetting();
+    sfx.setEnabled(soundOn);
+    narrator.setEnabled(soundOn);
     updateSoundButton();
-    if (soundOn) playSfx('click');
+    if (!soundOn) narrator.stop();
+    else playSfx('click');
   });
 
   fsBtn.addEventListener('click', function () {
@@ -1812,38 +1906,8 @@ function wireEvents(): void {
   window.addEventListener('resize', scaleStage);
   window.addEventListener('orientationchange', scaleStage);
 
-  document.addEventListener('keydown', function (e: KeyboardEvent) {
+  document.addEventListener('keydown', function () {
     unlockAudio();
-    const key = e.key || '';
-    if (key === 'Escape' || key === 'Esc' || key === 'BrowserBack') {
-      if (joinOverlayOpen) {
-        closeJoinOverlay();
-        e.preventDefault();
-      }
-      return;
-    }
-    if (key === 'ArrowRight' || key === 'ArrowLeft' || key === 'ArrowDown' || key === 'ArrowUp') {
-      // Simple remote-friendly focus cycle through visible buttons.
-      const nodes = document.querySelectorAll('button');
-      const visible: HTMLElement[] = [];
-      let i = 0;
-      for (i = 0; i < nodes.length; i++) {
-        const b = nodes[i] as HTMLButtonElement;
-        if (b.disabled) continue;
-        if (b.hasAttribute('hidden')) continue;
-        if (!b.offsetParent && getComputedStyle(b).position !== 'fixed') continue;
-        visible.push(b);
-      }
-      if (visible.length === 0) return;
-      const active = document.activeElement as HTMLElement;
-      const idx = visible.indexOf(active);
-      let nextIdx = 0;
-      if (idx < 0) nextIdx = 0;
-      else if (key === 'ArrowRight' || key === 'ArrowDown') nextIdx = (idx + 1) % visible.length;
-      else nextIdx = (idx - 1 + visible.length) % visible.length;
-      visible[nextIdx].focus();
-      e.preventDefault();
-    }
   });
 }
 
@@ -1857,13 +1921,14 @@ function boot(): void {
   brandEl.innerHTML = brandMarkHtml();
   lobbyLogo.innerHTML = brandMarkHtml();
   feltLogo.innerHTML = feltLogoHtml();
-  startBtnIcon.innerHTML = iconSvg('arrowRight');
-  updateJoinChip();
   updateSoundButton();
   updateFullscreenButton();
   wireEvents();
   scaleStage();
   initHost();
+  // Tizen 4 / Chromium 56 allows audio without a gesture. On desktop browsers
+  // this first attempt stays silent; the first tap or key press unlocks audio.
+  unlockAudio();
 }
 
 boot();

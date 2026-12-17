@@ -4,6 +4,7 @@ import { Card } from './cards';
 import {
   GameEvent,
   GameState,
+  HiloPending,
   RoundResult,
   canStartGame,
   connectedCount,
@@ -39,8 +40,15 @@ export interface PlayerView {
 export interface PendingView {
   playerId: string;
   source: 'draw' | 'discard';
-  /** Always present for the actor. For others only when the card was public (discard). */
-  card?: Card;
+  /** Public: the drawn/taken card is shown face up in the middle of the TV table. */
+  card: Card;
+}
+
+export interface PendingHiloView {
+  playerId: string;
+  cells: number[];
+  cards: Card[];
+  lines: number[][];
 }
 
 export interface GameView {
@@ -49,8 +57,12 @@ export interface GameView {
   roundNumber: number;
   players: PlayerView[];
   selfId: string | null;
+  /** First joined player (seat 0); controls start / next round / new game from the phone. */
+  hostId: string | null;
   starterId: string | null;
   currentPlayerId: string | null;
+  /** Set while the actor of a diagonal HILO picks the slide direction on the phone. */
+  pendingHilo: PendingHiloView | null;
   finishing: { enderId: string; turnsLeft: number } | null;
   drawCount: number;
   discardCount: number;
@@ -71,8 +83,9 @@ const VIEW_EVENT_COUNT = 30;
  * Builds a view for the TV (selfId = null) or for one phone (selfId = player id).
  * - Own hidden cards are included for the owner only.
  * - Other players' hidden cards are never included.
- * - A freshly drawn card is included for the actor only.
- * - The TV never gets any hidden card, including no drawn card.
+ * - The freshly drawn / taken card is public: it lies face up in the middle of
+ *   the TV table so everyone can see which card is currently held.
+ * - The TV never gets any face-down card, and never the draw pile.
  */
 export function buildView(state: GameState, selfId: string | null): GameView {
   const lastResult = state.roundResult;
@@ -117,10 +130,19 @@ export function buildView(state: GameState, selfId: string | null): GameView {
     pending = {
       playerId: state.pending.playerId,
       source: state.pending.source,
+      card: state.pending.card,
     };
-    if (state.pending.source === 'discard' || state.pending.playerId === selfId) {
-      pending.card = state.pending.card;
-    }
+  }
+
+  let pendingHilo: PendingHiloView | null = null;
+  if (state.pendingHilo) {
+    const ph: HiloPending = state.pendingHilo;
+    pendingHilo = {
+      playerId: ph.playerId,
+      cells: ph.cells.slice(),
+      cards: ph.cards.slice(),
+      lines: ph.lines.map(function (line) { return line.slice(); }),
+    };
   }
 
   if (lastResult) {
@@ -138,8 +160,10 @@ export function buildView(state: GameState, selfId: string | null): GameView {
     roundNumber: state.roundNumber,
     players: players,
     selfId: selfId,
+    hostId: state.players.length > 0 ? state.players[0].id : null,
     starterId: state.starterId,
     currentPlayerId: state.currentPlayerId,
+    pendingHilo: pendingHilo,
     finishing: state.finishing ? { enderId: state.finishing.enderId, turnsLeft: state.finishing.turnsLeft } : null,
     drawCount: state.drawPile.length,
     discardCount: state.discardPile.length,

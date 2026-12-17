@@ -164,7 +164,23 @@ export interface PingMessage {
   n: number;
 }
 
-export type ClientToHost = JoinMessage | ActionMessage | PingMessage;
+export type HostCommand =
+  | 'start'
+  | 'nextRound'
+  | 'newGame'
+  | 'autoReveal'
+  | 'autoPlay'
+  | 'autoHilo'
+  | 'removePlayer';
+
+/** Sent by the host phone (first joined player) to control the TV host. */
+export interface HostCommandMessage {
+  t: 'host';
+  command: HostCommand;
+  playerId?: string;
+}
+
+export type ClientToHost = JoinMessage | ActionMessage | PingMessage | HostCommandMessage;
 
 export interface WelcomeMessage {
   t: 'welcome';

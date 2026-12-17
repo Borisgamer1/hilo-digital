@@ -6,6 +6,7 @@ import { brandMarkHtml, cardHtml, cardInnerHtml, ensureCardSprite, iconSvg } fro
 import { GameView, PlayerView, selfPlayer, viewPlayer } from '../shared/views';
 import {
   getPeerOptions,
+  HostCommand,
   isValidRoomCode,
   normalizeRoomCode,
   parseRoomFromQuery,
@@ -13,6 +14,7 @@ import {
   safeParseMessage,
 } from '../shared/protocol';
 import { GameEvent, MAX_NAME_LENGTH } from '../shared/engine';
+import { createSfx, SfxName, SfxPlayer } from '../shared/sfx';
 
 // ---------------------------------------------------------------------------
 // DOM handles
@@ -40,6 +42,7 @@ const gameFsBtn = byId<HTMLButtonElement>('gameFsBtn');
 const headerRound = byId<HTMLElement>('headerRound');
 const roomPill = byId<HTMLElement>('roomPill');
 const connDot = byId<HTMLElement>('connDot');
+const lobbyPanel = byId<HTMLElement>('lobbyPanel');
 const selfBar = byId<HTMLElement>('selfBar');
 const opps = byId<HTMLElement>('opps');
 const tableStrip = byId<HTMLElement>('tableStrip');
@@ -70,7 +73,7 @@ interface PendingJoin {
 
 type ConnState = 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'offline';
 type SheetMode = 'hidden' | 'round' | 'gameover';
-type InteractionKind = 'none' | 'reveal2' | 'swap' | 'discardReveal';
+type InteractionKind = 'none' | 'reveal2' | 'swap' | 'discardReveal' | 'hilo';
 
 interface CellRef {
   btn: HTMLButtonElement;
@@ -121,12 +124,16 @@ let toastTimer: number | null = null;
 let lastReconnectSig = '';
 
 let cellRefs: CellRef[] = [];
+let hiloCompacting = false;
+let lobbySig = '';
 
 let sheetTimer: number | null = null;
 let nextFlipDelays: { [cell: number]: number } = {};
 let roundDealPending = false;
 let skipSheetDelayOnce = false;
 const PHONE_EASE = 'cubic-bezier(0.2, 0.8, 0.2, 1)';
+const sfx: SfxPlayer = createSfx();
+let audioUnlocked = false;
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -192,14 +199,72 @@ function updateUrlRoom(room: string): void {
   }
 }
 
-function showToast(message: string): void {
+function showToast(message: string, ms?: number): void {
   toastEl.textContent = message;
   toastEl.classList.add('is-visible');
   if (toastTimer) window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(function () {
     toastTimer = null;
     toastEl.classList.remove('is-visible');
-  }, 2800);
+  }, ms || 2200);
+}
+
+// ---------------------------------------------------------------------------
+// Audio, haptics and host control
+// ---------------------------------------------------------------------------
+
+function vibrate(pattern: number | number[]): void {
+  try {
+    const nav: any = navigator;
+    if (nav && typeof nav.vibrate === 'function') nav.vibrate(pattern);
+  } catch (e) { /* haptics are optional */ }
+}
+
+/** Called from the first touch/click only (browser autoplay rules). */
+function unlockPhoneAudio(): void {
+  audioUnlocked = true;
+  sfx.unlock();
+}
+
+function playSfx(name: SfxName): void {
+  if (!audioUnlocked) return;
+  sfx.play(name);
+}
+
+function isHost(): boolean {
+  return !!(view && view.hostId && view.selfId === view.hostId);
+}
+
+function playerNameOf(v: GameView | null, id: string): string {
+  if (!v || !id) return '';
+  const p = viewPlayer(v, id);
+  return p ? p.name : '';
+}
+
+/** Host commands travel to the TV host and are validated again there. */
+function sendHostCommand(command: HostCommand, playerId?: string): void {
+  if (!view || !joined) return;
+  if (!isHost()) {
+    showToast('Nur der Host steuert das Spiel', 2000);
+    playSfx('error');
+    vibrate(30);
+    return;
+  }
+  if (connState !== 'connected' || !conn || !conn.open) {
+    showToast('Nicht verbunden', 2000);
+    playSfx('error');
+    return;
+  }
+  const msg: any = { t: 'host', command: command };
+  if (playerId) msg.playerId = playerId;
+  try {
+    conn.send(msg);
+    playSfx('click');
+    vibrate(10);
+  } catch (e) {
+    showToast('Senden fehlgeschlagen', 2000);
+    playSfx('error');
+  }
 }
 
 function setJoinError(message: string): void {
@@ -410,6 +475,8 @@ function handleWelcome(msg: any): void {
   selectedCells = [];
   lastKind = 'none';
   drawMode = 'swap';
+  hiloCompacting = false;
+  lobbySig = '';
   joinErrorText = '';
   updateUrlRoom(room);
   renderAll();
@@ -668,9 +735,11 @@ function handleMessage(msg: any): void {
     clearLockTimer();
     preparePhoneAnimations(prevView, nextView, events);
     renderAll();
+    hiloCompacting = false;
     runPhoneAnimations(prevView, nextView, events, beforeRects);
     nextFlipDelays = {};
     roundDealPending = false;
+    handlePhoneEvents(prevView, nextView, events);
     return;
   }
   if (t === 'rejected') {
@@ -680,8 +749,12 @@ function handleMessage(msg: any): void {
   if (t === 'error') {
     actionLock = false;
     clearLockTimer();
-    showToast(msg.message || 'Fehlgeschlagen.');
+    showToast(msg.message || 'Fehlgeschlagen.', 2200);
+    playSfx('error');
+    vibrate(35);
+    selectedCells = [];
     if (joined && view) {
+      renderBoard();
       renderDock();
       updatePileActionability();
     }
@@ -724,6 +797,7 @@ function currentKind(): InteractionKind {
   const self = selfPlayer(view);
   if (!self) return 'none';
   if (view.phase === 'reveal2' && self.initialRevealed === 0) return 'reveal2';
+  if (view.phase === 'playing' && self.isCurrent && view.pendingHilo && view.pendingHilo.playerId === self.id) return 'hilo';
   if (view.phase === 'playing' && self.isCurrent && view.pending && view.pending.playerId === self.id) {
     if (view.pending.source === 'discard') return 'swap';
     return drawMode === 'discardReveal' ? 'discardReveal' : 'swap';
@@ -851,6 +925,12 @@ function discardTargetRect(): RectBox | null {
 function preparePhoneAnimations(prev: GameView | null, next: GameView, events: GameEvent[]): void {
   nextFlipDelays = {};
   roundDealPending = !!prev && hasDealEvent(events);
+  hiloCompacting = false;
+  const selfNow = next.selfId || '';
+  let h = 0;
+  for (h = 0; h < events.length; h++) {
+    if (events[h].type === 'hilo' && events[h].playerId === selfNow) hiloCompacting = true;
+  }
   if (!prev || !motionOkPhone()) return;
   const self = next.selfId || '';
   let offset = 0;
@@ -998,6 +1078,7 @@ function animatePhoneDeal(): void {
 
 function runPhoneAnimations(prev: GameView | null, next: GameView, events: GameEvent[], before: PhoneRects): void {
   if (!prev || !motionOkPhone()) return;
+  const waveDelays: { [pid: string]: number } = {};
   let i = 0;
   for (i = 0; i < events.length; i++) {
     const ev = events[i];
@@ -1090,11 +1171,36 @@ function runPhoneAnimations(prev: GameView | null, next: GameView, events: GameE
         }
       }
     } else if (ev.type === 'hilo' && ev.cells && ev.cells.length > 0) {
+      const waveDelay = waveDelays[pid] || 0;
       if (!isSelf) {
-        pulsePilePhone('discard', 'is-landed', 460, 260);
+        pulsePilePhone('discard', 'is-landed', 460, 260 + waveDelay);
+        waveDelays[pid] = waveDelay + 440;
         continue;
       }
       const toDiscard = discardTargetRect();
+      board.classList.remove('is-hilo');
+      void board.offsetWidth;
+      board.classList.add('is-hilo');
+      window.setTimeout(function () { board.classList.remove('is-hilo'); }, 900);
+      // Remaining cards slide together into their new cells (no gaps, no placeholders).
+      if (ev.moves && ev.moves.length > 0) {
+        let m = 0;
+        for (m = 0; m < ev.moves.length; m++) {
+          const mv = ev.moves[m];
+          const from = before.cells[mv.from];
+          const toCellEl = board.querySelector('.cell[data-cell="' + String(mv.to) + '"]') as HTMLElement | null;
+          const destCard = toCellEl ? (toCellEl.querySelector('.card') as HTMLElement | null) : null;
+          const toRect = destCard ? phoneRect(destCard) : phoneRect(toCellEl);
+          if (!from || !toRect) continue;
+          const up = mv.to < mv.from;
+          const delay = waveDelay + 150 + m * 16;
+          if (destCard && destCard.getAttribute('data-card-id') === mv.card.id) {
+            animatePhoneCard(destCard, from, toRect, { duration: 420, delay: delay, arc: up ? -26 : 16, rot: up ? -2 : 2 });
+          } else {
+            spawnPhoneGhost(mv.card, from, toRect, { faceUp: true, duration: 420, delay: delay, arc: up ? -26 : 16 });
+          }
+        }
+      }
       if (toDiscard) {
         let lastLand = 0;
         let k = 0;
@@ -1102,22 +1208,108 @@ function runPhoneAnimations(prev: GameView | null, next: GameView, events: GameE
           const idx2 = ev.cells[k];
           const from = before.cells[idx2];
           const card = ev.cards && ev.cards[k] ? ev.cards[k] : null;
-          const delay = 60 + k * 95;
+          const delay = waveDelay + 40 + k * 80;
           if (from) {
             spawnPhoneGhost(card, from, toDiscard, {
               faceUp: !!card,
-              duration: 660,
-              arc: -56,
+              duration: 620,
+              arc: -46,
               rot: k % 2 === 0 ? -6 : 6,
               spin: k % 2 === 0 ? 16 : -16,
               delay: delay,
             });
           }
-          lastLand = Math.max(lastLand, delay + 600);
+          lastLand = Math.max(lastLand, delay + 580);
         }
         pulsePilePhone('discard', 'is-landed', 460, lastLand);
       }
+      waveDelays[pid] = waveDelay + 460;
     }
+  }
+}
+
+function handlePhoneEvents(prev: GameView | null, next: GameView, events: GameEvent[]): void {
+  const selfNow = next.selfId || '';
+  const prevPhase = prev ? prev.phase : '';
+  const announced: { [pid: string]: boolean } = {};
+  let i = 0;
+  for (i = 0; i < events.length; i++) {
+    const ev = events[i];
+    const pid = ev.playerId || '';
+    const isSelf = pid === selfNow;
+    const name = ev.name || playerNameOf(next, pid);
+    if (ev.type === 'start' || ev.type === 'nextRound' || ev.type === 'newGame') {
+      if (next.phase === 'reveal2') playSfx('deal');
+    } else if (ev.type === 'initialReveal') {
+      if (isSelf) {
+        playSfx('flip');
+        vibrate(10);
+      }
+    } else if (ev.type === 'playStart') {
+      if (isSelf) {
+        showToast('Du bist dran', 1700);
+        playSfx('turn');
+        vibrate(18);
+      }
+    } else if (ev.type === 'draw') {
+      if (isSelf) {
+        playSfx('draw');
+        vibrate(8);
+      }
+    } else if (ev.type === 'takeDiscard') {
+      if (isSelf) {
+        playSfx('take');
+        vibrate(8);
+      }
+    } else if (ev.type === 'swap') {
+      if (isSelf) {
+        playSfx('swap');
+        vibrate(10);
+      }
+    } else if (ev.type === 'discardReveal') {
+      if (isSelf) {
+        playSfx('place');
+        vibrate(10);
+      }
+    } else if (ev.type === 'hiloPending') {
+      const mineNow = !!(next.pendingHilo && next.pendingHilo.playerId === selfNow);
+      if (mineNow) {
+        showToast('HILO! Wähle die Richtung', 2400);
+        playSfx('hiloChoice');
+        vibrate([24, 40, 24]);
+      } else {
+        showToast((name || 'Ein Spieler') + ' hat HILO – wählt die Richtung', 2000);
+        playSfx('hiloChoice');
+        vibrate(12);
+      }
+    } else if (ev.type === 'hilo') {
+      if (ev.final) continue;
+      if (announced[pid]) continue;
+      announced[pid] = true;
+      if (isSelf) {
+        showToast('HILO! Karten zusammengeschoben', 1900);
+        playSfx('hilo');
+        vibrate([18, 36, 18]);
+      } else {
+        showToast((name || 'Ein Spieler') + ' hat HILO', 1700);
+        playSfx('hilo');
+        vibrate(10);
+      }
+    } else if (ev.type === 'lastRound') {
+      showToast('Letzte Runde – jeder hat noch einen Zug', 2800);
+      playSfx('lastRound');
+      vibrate([26, 50, 26]);
+    }
+  }
+  if (next.phase === 'roundEnd' && prevPhase !== 'roundEnd') {
+    playSfx('roundEnd');
+    vibrate([20, 40, 20]);
+  } else if (next.phase === 'gameOver' && prevPhase !== 'gameOver') {
+    const winners = next.roundResult ? next.roundResult.championIds : [];
+    const selfWon = winners.indexOf(selfNow) >= 0;
+    playSfx(selfWon ? 'win' : 'roundEnd');
+    vibrate(selfWon ? [40, 70, 40, 70, 60] : [20, 40, 20]);
+    if (selfWon) showToast(winners.length > 1 ? 'Gleichstand – ihr gewinnt!' : 'Du gewinnst das Spiel!', 2600);
   }
 }
 
@@ -1125,11 +1317,10 @@ function updatePileActionability(): void {
   if (!view) return;
   const self = selfPlayer(view);
   const myTurn = !!(view.phase === 'playing' && self && self.isCurrent);
-  const noPending = myTurn && !view.pending;
+  const noPending = myTurn && !view.pending && !view.pendingHilo;
   const canDraw = noPending && !actionLock;
-  const myPendingDraw = !!(myTurn && view.pending && view.pending.playerId === self!.id && view.pending.source === 'draw');
   const canTake = noPending && !!view.discardTop && !actionLock;
-  const canDiscard = !actionLock && (canTake || myPendingDraw);
+  const canDiscard = canTake;
   const drawBtn = tableStrip.querySelector('[data-pile="draw"]') as HTMLButtonElement | null;
   const discBtn = tableStrip.querySelector('[data-pile="discard"]') as HTMLButtonElement | null;
   if (drawBtn) {
@@ -1148,40 +1339,16 @@ function onPileTap(pile: string): void {
   if (!view || !joined || actionLock) return;
   const self = selfPlayer(view);
   if (!self || view.phase !== 'playing' || !self.isCurrent) return;
-  if (!view.pending) {
-    if (pile === 'draw') {
-      sendAction({ type: 'draw' });
-    } else if (pile === 'discard' && view.discardTop) {
-      sendAction({ type: 'takeDiscard' });
-    }
-    return;
+  if (view.pending || view.pendingHilo) return;
+  if (pile === 'draw') {
+    playSfx('draw');
+    vibrate(8);
+    sendAction({ type: 'draw' });
+  } else if (pile === 'discard' && view.discardTop) {
+    playSfx('take');
+    vibrate(8);
+    sendAction({ type: 'takeDiscard' });
   }
-  if (view.pending.playerId !== self.id || view.pending.source !== 'draw') return;
-  if (pile !== 'discard') return;
-  const info = getInteraction();
-  if (info.kind === 'discardReveal') {
-    if (info.selected.length === 1) {
-      sendAction({ type: 'discardReveal', index: info.selected[0] });
-    } else {
-      showToast('Verdeckte Karte wählen');
-    }
-    return;
-  }
-  if (info.selected.length === 1) {
-    const idx = info.selected[0];
-    const cell = self.grid[idx];
-    if (cell && cell.state === 'hidden') {
-      sendAction({ type: 'discardReveal', index: idx });
-    } else {
-      showToast('Verdeckte Karte wählen');
-    }
-    return;
-  }
-  // Tap on the discard pile while holding a drawn card: switch to "discard & reveal".
-  drawMode = 'discardReveal';
-  selectedCells = [];
-  renderBoard();
-  renderDock();
 }
 
 function onCellTap(index: number): void {
@@ -1192,14 +1359,37 @@ function onCellTap(index: number): void {
     const pos = selectedCells.indexOf(index);
     if (pos >= 0) {
       selectedCells.splice(pos, 1);
+      playSfx('click');
     } else if (selectedCells.length < 2) {
       selectedCells.push(index);
+      playSfx('flip');
+      vibrate(10);
     } else {
       selectedCells = [selectedCells[1], index];
+      playSfx('flip');
+      vibrate(10);
     }
-  } else if (info.kind === 'swap' || info.kind === 'discardReveal') {
-    if (selectedCells.length === 1 && selectedCells[0] === index) selectedCells = [];
-    else selectedCells = [index];
+    if (selectedCells.length === 2) {
+      // Direct UX: the second tap sends the action immediately, no confirm button.
+      const pair = [selectedCells[0], selectedCells[1]];
+      renderBoard();
+      sendAction({ type: 'revealInitial', cells: pair });
+      return;
+    }
+  } else if (info.kind === 'swap') {
+    selectedCells = [index];
+    renderBoard();
+    playSfx('swap');
+    vibrate(10);
+    sendAction({ type: 'swap', index: index });
+    return;
+  } else if (info.kind === 'discardReveal') {
+    selectedCells = [index];
+    renderBoard();
+    playSfx('place');
+    vibrate(10);
+    sendAction({ type: 'discardReveal', index: index });
+    return;
   } else {
     return;
   }
@@ -1233,8 +1423,54 @@ function buildBoard(): void {
 
 function renderHeader(): void {
   if (!view) return;
-  headerRound.textContent = 'Runde ' + String(view.roundNumber);
+  headerRound.textContent = view.phase === 'lobby' ? 'Lobby' : 'Runde ' + String(view.roundNumber);
   roomPill.textContent = view.roomCode;
+}
+
+function renderLobbyPanel(): void {
+  if (!view) return;
+  const meHost = isHost();
+  const host = viewPlayer(view, view.hostId);
+  const hostName = host ? host.name : '';
+  const sig = view.phase + '|' + (view.hostId || '') + '|' + (view.canStart ? '1' : '0') + '|' + (view.selfId || '') + '|' +
+    view.players.map(function (p) { return p.id + ':' + p.name + ':' + (p.connected ? '1' : '0'); }).join('|');
+  if (sig === lobbySig) return;
+  lobbySig = sig;
+
+  let rows = '';
+  let i = 0;
+  for (i = 0; i < view.players.length; i++) {
+    const p = view.players[i];
+    const isMe = p.id === view.selfId;
+    const pIsHost = p.id === view.hostId;
+    rows +=
+      '<div class="lobby-row' + (pIsHost ? ' is-host' : '') + (p.connected ? '' : ' is-offline') + '" data-lobby-player="' + esc(p.id) + '">' +
+      '<span class="lobby-idx">' + String(i + 1) + '</span>' +
+      '<span class="lobby-name">' + esc(p.name) +
+      (isMe ? '<span class="lobby-tag is-me">Du</span>' : '') +
+      (pIsHost ? '<span class="lobby-tag">Host</span>' : '') +
+      '</span>' +
+      (meHost && !p.connected
+        ? '<button type="button" class="lobby-remove" data-host-cmd="removePlayer" data-player="' + esc(p.id) + '">Entfernen</button>'
+        : '<span class="lobby-state">' + (p.connected ? 'Bereit' : 'Offline') + '</span>') +
+      '</div>';
+  }
+
+  let html = '<div class="lobby-card">';
+  if (meHost) {
+    html += '<div class="lobby-role is-host">' + iconSvg('crown') + '<span>Du bist Host</span></div>';
+    html += '<div class="lobby-headline">' + (view.canStart ? 'Alle bereit – du startest das Spiel.' : (view.players.length < 2 ? 'Warte auf Mitspieler.' : 'Warte auf verbundene Spieler.')) + '</div>';
+  } else {
+    html += '<div class="lobby-role">' + iconSvg('users') + '<span>Warte auf <b>' + esc(hostName || 'den Host') + '</b></span></div>';
+    html += '<div class="lobby-headline">' + (view.canStart ? esc(hostName || 'Der Host') + ' startet das Spiel am Handy.' : 'Es fehlen noch Spieler.') + '</div>';
+  }
+  html += '<div class="lobby-list">' + rows + '</div>';
+  html += '<p class="lobby-note">Der Fernseher ist nur Anzeige – gespielt und gesteuert wird am Handy.</p>';
+  if (meHost) {
+    html += '<button type="button" class="btn btn-primary lobby-start" data-host-cmd="start"' + (view.canStart ? '' : ' disabled') + '>' + iconSvg('arrowRight') + '<span>Spiel starten</span></button>';
+  }
+  html += '</div>';
+  lobbyPanel.innerHTML = html;
 }
 
 function selfSubtitle(self: PlayerView): string {
@@ -1244,6 +1480,7 @@ function selfSubtitle(self: PlayerView): string {
   }
   if (view.phase === 'playing') {
     if (self.isCurrent) {
+      if (view.pendingHilo) return 'HILO – Richtung wählen';
       if (view.pending && view.pending.playerId === self.id) {
         return view.pending.source === 'draw' ? 'Karte gezogen' : 'Ablage genommen';
       }
@@ -1289,8 +1526,9 @@ function renderOpps(): void {
   let html = '';
   for (i = 0; i < others.length; i++) {
     const p = others[i];
+    const hiloTurn = !!(view.pendingHilo && view.pendingHilo.playerId === p.id);
     html +=
-      '<div class="opp' + (p.isCurrent ? ' is-current' : '') + (p.connected ? '' : ' is-offline') + '" data-player-id="' + esc(p.id) + '">' +
+      '<div class="opp' + (p.isCurrent ? ' is-current' : '') + (hiloTurn ? ' is-hilo' : '') + (p.connected ? '' : ' is-offline') + '" data-player-id="' + esc(p.id) + '">' +
       '<span class="opp-name">' + esc(p.name) + '</span><span class="opp-total">' + fmtNum(p.total) + '</span>' +
       '</div>';
   }
@@ -1304,10 +1542,9 @@ function renderTable(): void {
   const pendingPlayer = pending ? viewPlayer(view, pending.playerId) : null;
   const self = selfPlayer(view);
   const myTurn = !!(view.phase === 'playing' && self && self.isCurrent);
-  const myPendingDraw = !!(myTurn && pending && pending.playerId === self!.id && pending.source === 'draw');
-  const canDraw = !!(myTurn && !pending && !actionLock);
+  const canDraw = !!(myTurn && !pending && !view.pendingHilo && !actionLock);
   const canTake = !!(canDraw && top);
-  const canDiscard = !actionLock && (canTake || myPendingDraw);
+  const canDiscard = canTake;
 
   let holdHtml = '';
   if (pending && pending.card) {
@@ -1323,6 +1560,13 @@ function renderTable(): void {
     holdHtml =
       '<div class="hold-visual"><div class="hold-empty">' + iconSvg('eye') + '<span>' + who + ' ' + verb + '</span></div></div>' +
       '<div class="table-label">Mitte</div><div class="table-value">&nbsp;</div>';
+  } else if (view.pendingHilo) {
+    const ph = view.pendingHilo;
+    const mine = ph.playerId === view.selfId;
+    const who = mine ? 'Du' : (playerNameOf(view, ph.playerId) || 'Jemand');
+    holdHtml =
+      '<div class="hold-visual"><div class="hold-empty is-hilo"><span class="hold-hilo">HILO</span><span>' + esc(who) + (mine ? ' wählst' : ' wählt') + '</span></div></div>' +
+      '<div class="table-label">Richtung</div><div class="table-value is-accent">' + (mine ? 'unten wählen' : '&nbsp;') + '</div>';
   } else if (view.phase === 'reveal2') {
     holdHtml =
       '<div class="hold-visual"><div class="hold-empty">' + iconSvg('eye') + '<span>Startkarten</span></div></div>' +
@@ -1352,7 +1596,7 @@ function renderTable(): void {
   }
 
   const drawHint = canDraw ? 'Ziehen' : '';
-  const discardHint = myPendingDraw ? 'Ablegen' : (canTake ? 'Nehmen' : '');
+  const discardHint = canTake ? 'Nehmen' : '';
   const drawSub = String(view.drawCount) + (view.drawCount === 1 ? ' Karte' : ' Karten');
   const discardSub = top ? cardName(top) : 'Leer';
   const drawAria = 'Stapel, ' + drawSub + (canDraw ? ', Karte ziehen' : '');
@@ -1377,6 +1621,7 @@ function renderBoard(): void {
   if (!view) return;
   const self = selfPlayer(view);
   const info = getInteraction();
+  const hiloCells = view.pendingHilo && view.pendingHilo.playerId === (view.selfId || '') ? view.pendingHilo.cells : null;
   let i = 0;
   for (i = 0; i < 9; i++) {
     const ref = cellRefs[i];
@@ -1397,7 +1642,7 @@ function renderBoard(): void {
       ref.cardId = null;
       ref.state = 'empty';
       ref.btn.classList.add('is-empty');
-      ref.btn.classList.remove('is-selectable', 'is-selected');
+      ref.btn.classList.remove('is-selectable', 'is-selected', 'is-hilo-line');
       ref.btn.disabled = true;
       ref.btn.setAttribute('data-state', 'empty');
       ref.btn.removeAttribute('data-card');
@@ -1414,6 +1659,7 @@ function renderBoard(): void {
       const cardEl = document.createElement('div');
       cardEl.className = 'card';
       cardEl.innerHTML = cardInnerHtml(card);
+      cardEl.setAttribute('data-card-id', card.id);
       ref.btn.appendChild(cardEl);
       ref.cardEl = cardEl;
       ref.cardId = card.id;
@@ -1431,10 +1677,11 @@ function renderBoard(): void {
       ref.cardEl.classList.remove('is-swapping');
       ref.cardEl.classList.remove('is-revealed');
       ref.cardEl.innerHTML = cardInnerHtml(card);
+      ref.cardEl.setAttribute('data-card-id', card.id);
       ref.cardId = card.id;
       if (state === 'open') {
         ref.cardEl.classList.add('is-faceup');
-        if (!roundDealPending) {
+        if (!roundDealPending && !hiloCompacting) {
           void ref.cardEl.offsetWidth;
           ref.cardEl.classList.add('is-swapping');
           const el = ref.cardEl;
@@ -1479,7 +1726,19 @@ function renderBoard(): void {
     else ref.btn.classList.remove('is-selected');
     ref.btn.setAttribute('aria-label', 'Feld ' + String(i + 1) + ', ' + (state === 'open' ? cardName(card) : 'verdeckt'));
     ref.btn.setAttribute('aria-pressed', selected ? 'true' : 'false');
+    if (hiloCells && hiloCells.indexOf(i) >= 0) ref.btn.classList.add('is-hilo-line');
+    else ref.btn.classList.remove('is-hilo-line');
   }
+}
+
+function hostBtn(cmd: string, label: string, icon: string, cls: string): string {
+  return '<button type="button" class="dock-btn ' + cls + '" data-host-cmd="' + esc(cmd) + '">' + iconSvg(icon) + '<span>' + esc(label) + '</span></button>';
+}
+
+function setDock(kind: string, html: string): void {
+  dock.setAttribute('data-kind', kind);
+  gameScreen.setAttribute('data-dock-kind', kind);
+  dock.innerHTML = html;
 }
 
 function renderDock(): void {
@@ -1487,40 +1746,69 @@ function renderDock(): void {
   const self = selfPlayer(view);
   const info = getInteraction();
   const locked = actionLock;
-  const kind = info.kind;
   const selected = info.selected;
-  dock.setAttribute('data-kind', kind);
-  gameScreen.setAttribute('data-dock-kind', kind);
-  let html = '';
-
   if (!self) {
-    html = '<div class="dock-head"><div class="dock-title">Einen Moment</div></div>';
-    dock.innerHTML = html;
+    setDock('none', '<div class="dock-head"><div class="dock-title">Einen Moment</div></div>');
+    return;
+  }
+
+  if (view.phase === 'lobby') {
+    setDock('none', '');
+    return;
+  }
+
+  if (view.pendingHilo) {
+    const ph = view.pendingHilo;
+    const mine = ph.playerId === self.id;
+    const phName = playerNameOf(view, ph.playerId) || 'Mitspieler';
+    if (mine) {
+      setDock('hilo',
+        '<div class="dock-head"><div class="dock-row"><div class="dock-title">HILO! Wohin schieben?</div><div class="hilo-tag">Diagonale</div></div></div>' +
+        '<div class="hilo-choice">' +
+        '<button type="button" class="dock-btn hilo-btn" data-dock="hilo-up"' + (locked ? ' disabled' : '') + '>' +
+        '<span class="hilo-arrow">↑</span><span class="hilo-btn-text"><b>Nach oben</b><small>Spalten nach oben</small></span></button>' +
+        '<button type="button" class="dock-btn hilo-btn" data-dock="hilo-left"' + (locked ? ' disabled' : '') + '>' +
+        '<span class="hilo-arrow">←</span><span class="hilo-btn-text"><b>Nach links</b><small>Zeilen nach links</small></span></button>' +
+        '</div>');
+      return;
+    }
+    const phTarget = viewPlayer(view, ph.playerId);
+    let waitHtml =
+      '<div class="dock-head"><div class="dock-row"><div class="dock-title">HILO!</div><div class="hilo-tag">Diagonale</div></div>' +
+      '<div class="dock-text">' + esc(phName) + ' wählt die Richtung am Handy.</div></div>';
+    if (isHost() && phTarget && !phTarget.connected) {
+      waitHtml += '<div class="dock-actions">' + hostBtn('autoHilo', 'Für ' + phName + ' wählen', 'check', 'is-primary is-full') + '</div>';
+    }
+    setDock('hilo-wait', waitHtml);
     return;
   }
 
   if (view.phase === 'reveal2') {
     if (self.initialRevealed === 0) {
-      let text = 'Zwei Karten wählen';
-      if (selected.length === 1) text = 'Noch eine Karte';
-      else if (selected.length === 2) text = 'Beide aufdecken';
-      const canConfirm = selected.length === 2 && !locked;
-      html =
+      let text = 'Tippe 2 verdeckte Karten an';
+      if (selected.length === 1) text = 'Noch eine Karte antippen';
+      else if (selected.length === 2) text = 'Wird aufgedeckt …';
+      setDock('reveal2',
         '<div class="dock-row"><div class="dock-title">Startkarten</div>' +
         '<div class="dock-progress" aria-hidden="true"><i class="' + (selected.length >= 1 ? 'is-on' : '') + '"></i><i class="' + (selected.length >= 2 ? 'is-on' : '') + '"></i></div></div>' +
-        '<div class="dock-text">' + text + '</div>' +
-        '<div class="dock-actions"><button type="button" class="dock-btn is-primary is-full" data-dock="confirm"' + (canConfirm ? '' : ' disabled') + '>' + iconSvg('eye') + '<span>Aufdecken</span></button></div>';
-    } else {
-      let ready = 0;
-      let i = 0;
-      for (i = 0; i < view.players.length; i++) {
-        if (view.players[i].initialRevealed >= 2) ready += 1;
-      }
-      html =
-        '<div class="dock-head"><div class="dock-title">Startkarten offen</div>' +
-        '<div class="dock-text">' + String(ready) + ' von ' + String(view.players.length) + ' bereit</div></div>';
+        '<div class="dock-text">' + text + '</div>');
+      return;
     }
-    dock.innerHTML = html;
+    let ready = 0;
+    let offlinePlayer: PlayerView | null = null;
+    let i = 0;
+    for (i = 0; i < view.players.length; i++) {
+      const p = view.players[i];
+      if (p.initialRevealed >= 2) ready += 1;
+      else if (!p.connected && !offlinePlayer) offlinePlayer = p;
+    }
+    let waitHtml =
+      '<div class="dock-head"><div class="dock-title">Startkarten offen</div>' +
+      '<div class="dock-text">' + String(ready) + ' von ' + String(view.players.length) + ' bereit' + (offlinePlayer ? '' : ' – warte auf die anderen') + '</div></div>';
+    if (offlinePlayer && isHost()) {
+      waitHtml += '<div class="dock-actions">' + hostBtn('autoReveal:' + offlinePlayer.id, 'Für ' + offlinePlayer.name + ' aufdecken', 'eye', 'is-primary is-full') + '</div>';
+    }
+    setDock('reveal2-wait', waitHtml);
     return;
   }
 
@@ -1531,49 +1819,37 @@ function renderDock(): void {
       let text = '';
       if (view.finishing) {
         const left = view.finishing.turnsLeft;
-        if (self.isEnder) text = 'Noch ' + String(left) + ' ' + (left === 1 ? 'Zug' : 'Züge');
+        if (self.isEnder) text = 'Letzte Runde · noch ' + String(left) + ' ' + (left === 1 ? 'Zug' : 'Züge');
         else text = 'Letzter Zug · noch ' + String(left);
       }
-      html = '<div class="dock-head"><div class="dock-title">' + esc(curName) + ' am Zug</div>' + (text ? '<div class="dock-text">' + esc(text) + '</div>' : '') + '</div>';
-      dock.innerHTML = html;
+      let waitHtml = '<div class="dock-head"><div class="dock-title">' + esc(curName) + ' am Zug</div>' + (text ? '<div class="dock-text">' + esc(text) + '</div>' : '') + '</div>';
+      if (isHost() && cur && !cur.connected) {
+        waitHtml += '<div class="dock-actions">' + hostBtn('autoPlay', 'Zug für ' + cur.name, 'arrowRight', 'is-primary is-full') + '</div>';
+      }
+      setDock('wait', waitHtml);
       return;
     }
 
     if (!view.pending) {
-      html =
-        '<div class="dock-head"><div class="dock-title">Dein Zug</div>' +
-        '<div class="dock-text">Tippe auf Stapel oder Ablage.</div></div>';
-      dock.innerHTML = html;
+      setDock('turn', '<div class="dock-head"><div class="dock-title">Dein Zug</div><div class="dock-text">Tippe auf Stapel oder Ablage.</div></div>');
       return;
     }
 
     const heldName = view.pending.card ? cardName(view.pending.card) : 'Karte';
     if (view.pending.source === 'discard') {
-      const canConfirm = selected.length === 1 && !locked;
-      html =
-        '<div class="dock-head"><div class="dock-title">Tauschen</div><div class="dock-text">' + esc(heldName) + ' gegen eine Karte</div></div>' +
-        '<div class="dock-actions"><button type="button" class="dock-btn is-primary is-full" data-dock="confirm"' + (canConfirm ? '' : ' disabled') + '>' + iconSvg('swap') + '<span>' + (selected.length === 1 ? 'Tauschen' : 'Feld wählen') + '</span></button></div>';
-      dock.innerHTML = html;
+      setDock('swap',
+        '<div class="dock-head"><div class="dock-title">Tauschen</div><div class="dock-text">' + esc(heldName) + ' gegen eine Karte tauschen</div></div>' +
+        '<div class="dock-hint">Tippe die Karte an, die weg soll.</div>');
       return;
     }
 
-    // Pending card drawn from the draw pile: choose swap or discard + reveal.
     const isSwap = drawMode === 'swap';
-    let hiddenAvailable = false;
-    let i = 0;
-    for (i = 0; i < 9; i++) {
-      const c = self.grid[i];
-      if (c && c.state === 'hidden') hiddenAvailable = true;
-    }
-    const canConfirm = selected.length === 1 && !locked && (isSwap || hiddenAvailable);
-    const confirmLabel = selected.length === 1 ? (isSwap ? 'Tauschen' : 'Ablegen & aufdecken') : (isSwap ? 'Feld wählen' : 'Verdeckte Karte wählen');
-    html =
-      '<div class="segmented" role="group" aria-label="Zugart">' +
+    setDock(isSwap ? 'swap' : 'discardReveal',
+      '<div class="dock-row"><div class="segmented" role="group" aria-label="Zugart">' +
       '<button type="button" data-dock="mode-swap" class="' + (isSwap ? 'is-active' : '') + '" aria-pressed="' + (isSwap ? 'true' : 'false') + '">Tauschen</button>' +
       '<button type="button" data-dock="mode-discard" class="' + (!isSwap ? 'is-active' : '') + '" aria-pressed="' + (!isSwap ? 'true' : 'false') + '">Ablegen</button>' +
-      '</div>' +
-      '<div class="dock-actions"><button type="button" class="dock-btn is-primary is-full" data-dock="confirm"' + (canConfirm ? '' : ' disabled') + '>' + iconSvg(isSwap ? 'swap' : 'eye') + '<span>' + confirmLabel + '</span></button></div>';
-    dock.innerHTML = html;
+      '</div><div class="dock-held">' + esc(heldName) + '</div></div>' +
+      '<div class="dock-hint">' + (isSwap ? 'Tippe eine Karte an, um zu tauschen.' : 'Tippe eine verdeckte Karte an: ablegen & aufdecken.') + '</div>');
     return;
   }
 
@@ -1581,10 +1857,18 @@ function renderDock(): void {
     const rr = view.roundResult;
     const ender = rr ? viewPlayer(view, rr.enderId) : null;
     const enderName = ender ? ender.name : 'Jemand';
-    html =
-      '<div class="dock-head"><div class="dock-title">Runde gewertet</div><div class="dock-text">' + esc(enderName) + ' beendet</div></div>' +
-      '<div class="dock-actions"><button type="button" class="dock-btn is-primary is-full" data-dock="show-result">' + iconSvg('eye') + '<span>Wertung</span></button></div>';
-    dock.innerHTML = html;
+    const host = viewPlayer(view, view.hostId);
+    const hostName = host ? host.name : 'Host';
+    let html =
+      '<div class="dock-head"><div class="dock-title">Runde ' + String(view.roundNumber) + ' gewertet</div>' +
+      '<div class="dock-text">' + esc(enderName) + ' beendet' + (isHost() ? '' : ' · ' + esc(hostName) + ' startet weiter') + '</div></div>';
+    if (isHost()) {
+      html += '<div class="dock-actions"><button type="button" class="dock-btn is-ghost" data-dock="show-result">' + iconSvg('eye') + '<span>Wertung</span></button>' +
+        hostBtn('nextRound', 'Nächste Runde', 'arrowRight', 'is-primary') + '</div>';
+    } else {
+      html += '<div class="dock-actions"><button type="button" class="dock-btn is-primary is-full" data-dock="show-result">' + iconSvg('eye') + '<span>Wertung</span></button></div>';
+    }
+    setDock('result', html);
     return;
   }
 
@@ -1598,15 +1882,21 @@ function renderDock(): void {
       if (p) names += (names ? ' & ' : '') + p.name;
     }
     const text = winners.length > 1 ? names + ' teilen sich den Sieg' : (names ? names + ' gewinnt' : 'Spiel beendet');
-    html =
-      '<div class="dock-head"><div class="dock-title">Spiel beendet</div><div class="dock-text">' + esc(text) + '</div></div>' +
-      '<div class="dock-actions"><button type="button" class="dock-btn is-primary is-full" data-dock="show-result">' + iconSvg('crown') + '<span>Spielende</span></button></div>';
-    dock.innerHTML = html;
+    const host = viewPlayer(view, view.hostId);
+    const hostName = host ? host.name : 'Host';
+    let html =
+      '<div class="dock-head"><div class="dock-title">Spiel beendet</div><div class="dock-text">' + esc(text) + (isHost() ? '' : ' · ' + esc(hostName) + ' startet neu') + '</div></div>';
+    if (isHost()) {
+      html += '<div class="dock-actions"><button type="button" class="dock-btn is-ghost" data-dock="show-result">' + iconSvg('eye') + '<span>Wertung</span></button>' +
+        hostBtn('newGame', 'Neues Spiel', 'crown', 'is-primary') + '</div>';
+    } else {
+      html += '<div class="dock-actions"><button type="button" class="dock-btn is-primary is-full" data-dock="show-result">' + iconSvg('crown') + '<span>Spielende</span></button></div>';
+    }
+    setDock('result', html);
     return;
   }
 
-  html = '<div class="dock-head"><div class="dock-title">Einen Moment</div></div>';
-  dock.innerHTML = html;
+  setDock('none', '<div class="dock-head"><div class="dock-title">Einen Moment</div></div>');
 }
 
 // ---------------------------------------------------------------------------
@@ -1620,6 +1910,25 @@ function findRoundPlayer(rr: any, playerId: string): any {
     if (rr.results[i].playerId === playerId) return rr.results[i];
   }
   return null;
+}
+
+function sheetActions(cmd: 'nextRound' | 'newGame', label: string): string {
+  const host = view ? viewPlayer(view, view.hostId) : null;
+  const hostName = host ? host.name : 'Host';
+  if (isHost()) {
+    return (
+      '<div class="sheet-actions is-host">' +
+      '<button type="button" class="btn btn-secondary" data-sheet="close">Tisch</button>' +
+      '<button type="button" class="btn btn-primary" data-host-cmd="' + cmd + '">' + iconSvg(cmd === 'newGame' ? 'crown' : 'arrowRight') + '<span>' + esc(label) + '</span></button>' +
+      '</div>'
+    );
+  }
+  return (
+    '<div class="sheet-actions">' +
+    '<span class="sheet-wait">' + esc(hostName) + ' startet weiter</span>' +
+    '<button type="button" class="btn btn-secondary" data-sheet="close">Tisch</button>' +
+    '</div>'
+  );
 }
 
 function sheetHead(kicker: string, titleHtml: string): string {
@@ -1645,6 +1954,7 @@ function buildRoundSheet(): string {
     let tags = '';
     if (p.id === view.selfId) tags += '<span class="res-tag is-me">Du</span>';
     if (isEnder) tags += '<span class="res-tag">Ender</span>';
+    if (doubled) tags += '<span class="res-tag is-double">×2</span>';
     rows +=
       '<div class="res-row' + (isEnder ? ' is-ender' : '') + '" data-player-id="' + esc(p.id) + '">' +
       '<div><div class="res-name"><span class="res-player">' + esc(p.name) + '</span>' + tags + '</div><div class="res-detail">Summe ' + fmtNum(raw) + '</div></div>' +
@@ -1660,7 +1970,7 @@ function buildRoundSheet(): string {
     '<div class="res-head-row"><span>Spieler</span><span>Runde</span><span>Gesamt</span></div>' +
     rows +
     '</div>' +
-    '<div class="sheet-actions"><button type="button" class="btn btn-secondary" data-sheet="close">Tisch</button></div>' +
+    sheetActions('nextRound', 'Nächste Runde') +
     '</div>'
   );
 }
@@ -1726,7 +2036,7 @@ function buildGameOverSheet(): string {
     sheetHead('Spiel beendet', iconSvg('crown') + esc(title)) +
     '<div class="standings">' + standings + '</div>' +
     historyHtml +
-    '<div class="sheet-actions"><button type="button" class="btn btn-secondary" data-sheet="close">Tisch</button></div>' +
+    sheetActions('newGame', 'Neues Spiel') +
     '</div>'
   );
 }
@@ -1812,6 +2122,24 @@ function renderAll(): void {
   gameScreen.setAttribute('data-self', view.selfId || '');
   gameScreen.setAttribute('data-round', String(view.roundNumber));
 
+  if (view.phase === 'lobby') {
+    gameScreen.classList.add('is-lobby');
+    showEl(lobbyPanel, true);
+    renderHeader();
+    renderLobbyPanel();
+    renderDock();
+    clearSheetTimer();
+    sheetKeySeen = '';
+    sheetMode = 'hidden';
+    skipSheetDelayOnce = false;
+    renderSheet();
+    renderConn();
+    renderReconnect();
+    return;
+  }
+  gameScreen.classList.remove('is-lobby');
+  showEl(lobbyPanel, false);
+
   // Every fresh pending card starts in "swap" mode; the player can switch to
   // "discard & reveal" explicitly for the drawn card.
   const pend = view.pending;
@@ -1866,8 +2194,10 @@ function renderAll(): void {
 
 function handleDockAction(action: string | null): void {
   if (!view || !joined) return;
+  unlockPhoneAudio();
   if (action === 'mode-swap') {
     if (!actionLock && drawMode !== 'swap') {
+      playSfx('click');
       drawMode = 'swap';
       selectedCells = [];
       renderBoard();
@@ -1877,6 +2207,7 @@ function handleDockAction(action: string | null): void {
   }
   if (action === 'mode-discard') {
     if (!actionLock && drawMode !== 'discardReveal') {
+      playSfx('click');
       drawMode = 'discardReveal';
       selectedCells = [];
       renderBoard();
@@ -1885,24 +2216,56 @@ function handleDockAction(action: string | null): void {
     return;
   }
   if (action === 'show-result') {
+    if (actionLock) return;
+    playSfx('click');
     clearSheetTimer();
     sheetMode = view.phase === 'gameOver' ? 'gameover' : 'round';
     renderSheet();
     return;
   }
-  if (actionLock) return;
-  if (action === 'confirm') {
-    const info = getInteraction();
-    if (info.kind === 'reveal2') {
-      if (info.selected.length !== 2) return;
-      sendAction({ type: 'revealInitial', cells: [info.selected[0], info.selected[1]] });
-    } else if (info.kind === 'swap') {
-      if (info.selected.length !== 1) return;
-      sendAction({ type: 'swap', index: info.selected[0] });
-    } else if (info.kind === 'discardReveal') {
-      if (info.selected.length !== 1) return;
-      sendAction({ type: 'discardReveal', index: info.selected[0] });
+  if (action === 'hilo-up' || action === 'hilo-left') {
+    if (actionLock) return;
+    if (!view.pendingHilo || view.pendingHilo.playerId !== view.selfId) return;
+    playSfx('hiloChoice');
+    vibrate(18);
+    sendAction({ type: 'resolveHilo', direction: action === 'hilo-up' ? 'up' : 'left' });
+  }
+}
+
+function handleHostCommand(raw: string, playerId: string): void {
+  if (!view) return;
+  unlockPhoneAudio();
+  const sep = raw.indexOf(':');
+  const cmd = sep >= 0 ? raw.slice(0, sep) : raw;
+  const targetId = sep >= 0 ? raw.slice(sep + 1) : playerId;
+  if (!isHost()) {
+    showToast('Nur der Host steuert das Spiel', 2000);
+    playSfx('error');
+    vibrate(30);
+    return;
+  }
+  if (cmd === 'start') {
+    if (view.phase !== 'lobby') return;
+    if (!view.canStart) {
+      showToast(view.players.length < 2 ? 'Mindestens 2 Spieler nötig' : 'Warte auf Verbindung', 2000);
+      playSfx('error');
+      return;
     }
+    sendHostCommand('start');
+  } else if (cmd === 'nextRound') {
+    if (view.phase !== 'roundEnd') return;
+    sendHostCommand('nextRound');
+  } else if (cmd === 'newGame') {
+    if (view.phase !== 'gameOver') return;
+    sendHostCommand('newGame');
+  } else if (cmd === 'autoReveal') {
+    if (targetId) sendHostCommand('autoReveal', targetId);
+  } else if (cmd === 'autoPlay') {
+    if (view.phase === 'playing') sendHostCommand('autoPlay');
+  } else if (cmd === 'autoHilo') {
+    if (view.pendingHilo) sendHostCommand('autoHilo');
+  } else if (cmd === 'removePlayer') {
+    if (targetId) sendHostCommand('removePlayer', targetId);
   }
 }
 
@@ -1918,13 +2281,33 @@ function init(): void {
   buildBoard();
   updateFsButtons();
   joinFsBtn.addEventListener('click', function () {
+    unlockPhoneAudio();
+    playSfx('click');
     togglePhoneFullscreen();
   });
   gameFsBtn.addEventListener('click', function () {
+    unlockPhoneAudio();
+    playSfx('click');
     togglePhoneFullscreen();
   });
   document.addEventListener('fullscreenchange', updateFsButtons);
   document.addEventListener('webkitfullscreenchange', updateFsButtons);
+
+  // Unlock Web Audio on the first touch / click (browser autoplay rules).
+  document.addEventListener('pointerdown', unlockPhoneAudio, true);
+  document.addEventListener('click', function () {
+    unlockPhoneAudio();
+  }, true);
+
+  // Host controls and lobby buttons rendered into dynamic HTML.
+  document.addEventListener('click', function (ev) {
+    const el = ev.target as Element;
+    if (!el || !el.closest) return;
+    const cmdEl = el.closest('[data-host-cmd]') as HTMLButtonElement | null;
+    if (cmdEl && !cmdEl.disabled) {
+      handleHostCommand(cmdEl.getAttribute('data-host-cmd') || '', cmdEl.getAttribute('data-player') || '');
+    }
+  });
 
   tableStrip.addEventListener('click', function (ev) {
     const target = (ev.target as Element).closest('[data-pile]') as HTMLButtonElement | null;
@@ -1942,6 +2325,8 @@ function init(): void {
 
   joinForm.addEventListener('submit', function (ev) {
     ev.preventDefault();
+    unlockPhoneAudio();
+    playSfx('click');
     if (connState === 'connecting') return;
     const room = normalizeRoomCode(roomInput.value);
     const name = nameInput.value.replace(/\s+/g, ' ').trim().slice(0, MAX_NAME_LENGTH);
@@ -2053,6 +2438,11 @@ function init(): void {
     getLastJoinAttempts: function () { return lastJoinAttempts; },
     isFullscreen: function () { return isPhoneFullscreen(); },
     isFullscreenSupported: function () { return fullscreenSupported(); },
+    isHost: function () { return isHost(); },
+    isAudioUnlocked: function () { return audioUnlocked; },
+    isSfxSupported: function () { return sfx.isSupported(); },
+    getToastText: function () { return toastEl.textContent || ''; },
+    isToastVisible: function () { return toastEl.classList.contains('is-visible'); },
   };
 }
 

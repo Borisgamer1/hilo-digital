@@ -99,10 +99,39 @@ async function joinByLink(phone, code, name) {
 }
 
 async function revealInitial(phone) {
+  // Direct UX: the second card tap sends the reveal immediately (no confirm).
   await phone.waitForSelector('.cell.is-selectable[data-cell="0"]', { timeout: 30000 });
   await phone.click('.cell.is-selectable[data-cell="0"]');
   await phone.click('.cell.is-selectable[data-cell="1"]');
-  await phone.click('[data-dock="confirm"]');
+}
+
+/** Waits for the turn to end; answers a diagonal HILO choice if one appears. */
+async function waitTurnFinished(phone, prevId, preferDir) {
+  await phone.waitForFunction(
+    (id) => {
+      const h = window.__HILO_PHONE__;
+      const pv = h.getView();
+      if (!pv) return false;
+      if (pv.phase !== 'playing' || pv.currentPlayerId !== id) return true;
+      return !!(pv.pendingHilo && pv.pendingHilo.playerId === pv.selfId);
+    },
+    prevId,
+    { timeout: 25000 }
+  );
+  const pv = await phoneView(phone);
+  if (pv && pv.phase === 'playing' && pv.currentPlayerId === prevId && pv.pendingHilo) {
+    const selector = preferDir === 'left' ? '[data-dock="hilo-left"]' : '[data-dock="hilo-up"]';
+    await phone.click(selector);
+    await phone.waitForFunction(
+      (id) => {
+        const h = window.__HILO_PHONE__;
+        const next = h.getView();
+        return !!(next && (next.phase !== 'playing' || next.currentPlayerId !== id));
+      },
+      prevId,
+      { timeout: 30000 }
+    );
+  }
 }
 
 function roundPoints(raw, enderIndex) {
@@ -123,7 +152,7 @@ function roundPoints(raw, enderIndex) {
 
 /**
  * Plays turns until the round ends. Each phone uses the real UI:
- * draw or take discard, then swap or discard+reveal, pick a cell, confirm.
+ * draw or take discard, then swap or discard+reveal by tapping a cell directly.
  */
 async function playRound(tv, phonesById, options) {
   const maxTurns = (options && options.maxTurns) || 120;
@@ -142,7 +171,7 @@ async function playRound(tv, phonesById, options) {
         const pv = h.getView();
         if (!pv) return false;
         if (pv.phase !== 'playing') return true;
-        return pv.currentPlayerId === currentId && pv.selfId === currentId && pv.pending === null;
+        return pv.currentPlayerId === currentId && pv.selfId === currentId && pv.pending === null && !pv.pendingHilo;
       },
       curId,
       { timeout: 30000 }
@@ -196,27 +225,17 @@ async function playRound(tv, phonesById, options) {
     const improves = !!bestOpen && heldValue < bestOpen.value;
 
     if (pv.pending.source === 'draw' && hidden.length > 0 && !improves) {
+      // Direct UX: switch to discard mode and tap the hidden card once.
       await phone.click('[data-dock="mode-discard"]');
       const idx = hidden[turns % hidden.length];
       await phone.click('.cell[data-cell="' + idx + '"]');
-      // Direct tap on the discard pile lays down the selected drawn card.
-      await phone.click('[data-pile="discard"]');
     } else {
       // Swap into the highest open card, otherwise into the first occupied cell.
       const idx = bestOpen ? bestOpen.i : occupied[0];
       await phone.click('.cell[data-cell="' + idx + '"]');
-      await phone.click('[data-dock="confirm"]');
     }
 
-    await phone.waitForFunction(
-      (prevId) => {
-        const h = window.__HILO_PHONE__;
-        const next = h.getView();
-        return !!(next && (next.phase !== 'playing' || next.currentPlayerId !== prevId));
-      },
-      curId,
-      { timeout: 25000 }
-    );
+    await waitTurnFinished(phone, curId, turns % 2 === 0 ? 'left' : 'up');
     turns++;
     if (options && typeof options.stopAfter === 'number' && turns >= options.stopAfter) break;
   }
@@ -310,9 +329,17 @@ async function main() {
     }, null, { timeout: 20000 });
     const lobbyView = await tvView(tv);
     assert(lobbyView.players.map((p) => p.name).join(',') === 'Anna,Boris,Cem', 'Spielerreihenfolge auf dem TV');
-    const startEnabled = await tv.locator('#startBtn').isEnabled();
-    assert(startEnabled, 'Start-Button ist aktiv');
-    ok('Lobby zeigt Anna, Boris, Cem; Start ist frei');
+    assert((await tv.locator('#startBtn').count()) === 0, 'TV hat keinen Start-Button (reine Anzeige)');
+    assert((await tv.locator('[data-host]').count()) === 0, 'TV hat keine Aktions-Buttons');
+    const hostStart = phonePages[0].locator('#lobbyPanel [data-host-cmd="start"]');
+    assert((await hostStart.count()) === 1 && (await hostStart.isEnabled()), 'Host-Handy (Anna, erster Beitritt) hat den Start-Knopf');
+    assert((await phonePages[0].evaluate(() => window.__HILO_PHONE__.isHost())) === true, 'Anna (zuerst beigetreten) ist Host');
+    assert((await phonePages[1].evaluate(() => window.__HILO_PHONE__.isHost())) === false, 'Boris ist nicht Host');
+    assert((await phonePages[1].locator('[data-host-cmd]').count()) === 0, 'Gast-Handy hat keine Host-Knöpfe');
+    assert((await phonePages[2].locator('[data-host-cmd]').count()) === 0, 'Gast-Handy hat keine Host-Knöpfe (Cem)');
+    await shot(phonePages[0], '04-phone-lobby-host.png');
+    await shot(phonePages[1], '04b-phone-lobby-guest.png');
+    ok('Lobby zeigt Anna, Boris, Cem; nur Host-Handy Anna kann starten');
     await tv.waitForTimeout(500);
     await shot(tv, '03-tv-lobby-full.png');
     await shot(phonePages[0], '04-phone-lobby.png');
@@ -358,8 +385,8 @@ async function main() {
     ok('Falscher Code: 3 Versuche, Meldung „' + badErr + '“ nach ' + badMs + ' ms');
     await badCtx.close();
 
-    step('Host startet das Spiel, alle decken zwei Startkarten auf');
-    await tv.click('#startBtn');
+    step('Host startet das Spiel am Handy, alle decken zwei Startkarten auf');
+    await phonePages[0].click('#lobbyPanel [data-host-cmd="start"]');
     await waitTvPhase(tv, 'reveal2', { roundNumber: 1 });
     for (let i = 0; i < 3; i++) {
       await waitPhonePhase(phonePages[i], 'reveal2');
@@ -386,8 +413,7 @@ async function main() {
     await phonePages[0].waitForSelector('.cell.is-selectable[data-cell="0"]', { timeout: 30000 });
     await phonePages[0].click('.cell.is-selectable[data-cell="0"]');
     await phonePages[0].click('.cell.is-selectable[data-cell="1"]');
-    await shot(phonePages[0], '06-phone-reveal2-selected.png');
-    await phonePages[0].click('[data-dock="confirm"]');
+    await shot(phonePages[0], '06-phone-reveal2-card1.png');
     await revealInitial(phonePages[1]);
     await revealInitial(phonePages[2]);
     await waitTvPhase(tv, 'playing', { roundNumber: 1 });
@@ -430,6 +456,15 @@ async function main() {
       }, null, { timeout: 20000 });
       await curPhone.waitForTimeout(700);
       await shot(curPhone, '08b-phone-pending-draw.png');
+      const tvPending = await tvView(tv);
+      assert(!!tvPending.pending && !!tvPending.pending.card, 'Gezogene Karte ist am TV öffentlich sichtbar');
+      const otherPending = await phoneView(phonePages[1]);
+      assert(!!otherPending.pending && !!otherPending.pending.card && otherPending.pending.card.id === tvPending.pending.card.id, 'Auch andere Handys sehen die gezogene Karte');
+      const tvHeld = tv.locator('#poolCenter .pool-hold .card');
+      assert((await tvHeld.count()) === 1, 'Gezogene Karte liegt groß in der Tischmitte am TV');
+      const heldBox = await tvHeld.boundingBox();
+      assert(!!heldBox && heldBox.width >= 140, 'Gezogene Karte am TV ist groß (' + (heldBox ? Math.round(heldBox.width) : 0) + ' px)');
+      ok('Gezogene Karte öffentlich: TV ' + Math.round(heldBox.width) + ' px groß, auf allen Handys sichtbar');
       await curPhone.click('[data-dock="mode-discard"]');
       await curPhone.waitForTimeout(220);
       await shot(curPhone, '08c-phone-pending-discard-mode.png');
@@ -440,19 +475,11 @@ async function main() {
         if (self.grid[i].state === 'hidden') { idx = i; break; }
       }
       assert(idx >= 0, 'Verdeckte Karte für Ablage wählen');
+      const prevCur = tvBeforeLoop.currentPlayerId;
       await curPhone.click('.cell[data-cell="' + idx + '"]');
-      // Tap the discard pile to discard the drawn card and reveal the selected card.
-      const discardEnabled = await curPhone.locator('[data-pile="discard"]').isEnabled();
-      assert(discardEnabled, 'Ablagestapel ist zum Ablegen direkt antippbar');
-      await curPhone.click('[data-pile="discard"]');
       await curPhone.waitForTimeout(180);
       await shot(curPhone, '08d-phone-discard-reveal.png');
-      const prevCur = tvBeforeLoop.currentPlayerId;
-      await curPhone.waitForFunction((prevId) => {
-        const h = window.__HILO_PHONE__;
-        const next = h.getView();
-        return !!(next && (next.phase !== 'playing' || next.currentPlayerId !== prevId));
-      }, prevCur, { timeout: 25000 });
+      await waitTurnFinished(curPhone, prevCur, 'up');
     }
     let firstRoundAttempts = 0;
     while (true) {
@@ -466,18 +493,19 @@ async function main() {
       assert(afterRound.phase === 'gameOver', 'Runde endet mit roundEnd oder gameOver (' + afterRound.phase + ')');
       ok('Runde beendet nach ' + (turns + 1) + ' Zügen – Gesamtstand über 99, Spielende');
       await waitTvPhase(tv, 'gameOver');
-      await tv.waitForSelector('#resultOverlay:not([hidden]) [data-host="new-game"]', { timeout: 20000 });
+      await tv.waitForSelector('#resultOverlay:not([hidden]) .go-row', { timeout: 20000 });
       for (let i = 0; i < 3; i++) {
         await phonePages[i].waitForFunction(() => window.__HILO_PHONE__.getSheetMode() === 'gameover' && !document.getElementById('resultSheet').hidden, null, { timeout: 20000 });
       }
       const go = await tvView(tv);
       assert(!!go.roundResult && go.roundResult.gameOver === true, 'gameOver-Ergebnis vorhanden');
       assert(go.roundResult.championIds.length >= 1, 'Mindestens ein Sieger im gameOver-Ergebnis');
-      await tv.waitForTimeout(500);
+      await tv.waitForTimeout(1400);
       await shot(tv, '09a-tv-game-over.png');
       await shot(phonePages[0], '10a-phone-game-over.png');
       if (firstRoundAttempts >= 4) throw new Error('Kein roundEnd ohne Spielende erreicht');
-      await tv.click('[data-host="new-game"]');
+      await phonePages[0].waitForSelector('#resultSheet [data-host-cmd="newGame"]', { timeout: 15000 });
+      await phonePages[0].click('#resultSheet [data-host-cmd="newGame"]');
       await waitTvPhase(tv, 'reveal2', { roundNumber: 1 });
       for (let i = 0; i < 3; i++) await waitPhonePhase(phonePages[i], 'reveal2');
       for (let i = 0; i < 3; i++) await revealInitial(phonePages[i]);
@@ -508,7 +536,7 @@ async function main() {
     assert(rr.gameOver === false, 'Spiel ist nach Runde 1 noch nicht vorbei');
     ok('Wertung stimmt: Summen ' + raw.join(', ') + ' → Punkte ' + rr.results.map((r) => r.points).join(', ') + (expected.doubled ? ' (Ender verdoppelt)' : ' (Ender nicht verdoppelt)'));
     await tv.waitForSelector('#resultOverlay:not([hidden])', { timeout: 8000 });
-    await tv.waitForTimeout(300);
+    await tv.waitForTimeout(2300);
     await shot(tv, '09-tv-round-end.png');
     await shot(phonePages[0], '10-phone-round-result.png');
     const tvResVisible = await tv.locator('#resultOverlay').isVisible();
@@ -541,8 +569,9 @@ async function main() {
     assert((await phonePages[1].evaluate(() => window.__HILO_PHONE__.getSheetMode())) === 'round', 'Wertung erscheint nach Reconnect wieder');
     ok('Reload → automatischer Reconnect mit gleicher ID, Name, Stand');
 
-    step('Nächste Runde starten und anspielen');
-    await tv.click('[data-host="next-round"]');
+    step('Nächste Runde am Host-Handy starten und anspielen');
+    await phonePages[0].waitForSelector('#resultSheet [data-host-cmd="nextRound"]', { timeout: 15000 });
+    await phonePages[0].click('#resultSheet [data-host-cmd="nextRound"]');
     await waitTvPhase(tv, 'reveal2', { roundNumber: 2 });
     for (let i = 0; i < 3; i++) {
       await phonePages[i].waitForFunction(
@@ -589,7 +618,8 @@ async function main() {
       }
       assert(endState.phase === 'roundEnd', 'Runde endet mit roundEnd oder gameOver (' + endState.phase + ')');
       // Extremely rare: nobody scored above 0. Start another round and retry.
-      await tv.click('[data-host="next-round"]');
+      await phonePages[0].waitForSelector('#resultSheet [data-host-cmd="nextRound"]', { timeout: 15000 });
+      await phonePages[0].click('#resultSheet [data-host-cmd="nextRound"]');
       const nextNum = endState.roundNumber + 1;
       await waitTvPhase(tv, 'reveal2', { roundNumber: nextNum });
       for (let i = 0; i < 3; i++) await waitPhonePhase(phonePages[i], 'reveal2');
@@ -599,7 +629,7 @@ async function main() {
     }
     assert(gameOverReached, 'Spielende wurde erreicht');
     await waitTvPhase(tv, 'gameOver');
-    await tv.waitForSelector('#resultOverlay:not([hidden]) [data-host="new-game"]', { timeout: 20000 });
+    await tv.waitForSelector('#resultOverlay:not([hidden]) .go-row', { timeout: 20000 });
     for (let i = 0; i < 3; i++) {
       await phonePages[i].waitForFunction(() => window.__HILO_PHONE__.getSheetMode() === 'gameover' && !document.getElementById('resultSheet').hidden, null, { timeout: 20000 });
     }
@@ -613,7 +643,7 @@ async function main() {
     assert(goView.history.length >= 2, 'Rundenverlauf enthält mindestens zwei Runden');
     assert(goView.players.some((p) => p.total > 99), 'Mindestens ein Gesamtstand liegt über 99');
     ok('Spielende korrekt: Sieger ' + goResult.championIds.join(', ') + ' bei ' + minTotal + ' Punkten');
-    await tv.waitForTimeout(500);
+    await tv.waitForTimeout(1400);
     await shot(tv, '13-tv-game-over.png');
     await shot(phonePages[0], '14-phone-game-over.png');
 
@@ -624,8 +654,9 @@ async function main() {
     await phonePages[0].waitForFunction(() => window.__HILO_PHONE__.getSheetMode() === 'gameover' && !document.getElementById('resultSheet').hidden, null, { timeout: 5000 });
     ok('Spielende-Sheet lässt sich schließen und wieder öffnen');
 
-    step('Neues Spiel starten');
-    await tv.click('[data-host="new-game"]');
+    step('Neues Spiel am Host-Handy starten');
+    await phonePages[0].waitForSelector('#resultSheet [data-host-cmd="newGame"]', { timeout: 15000 });
+    await phonePages[0].click('#resultSheet [data-host-cmd="newGame"]');
     await waitTvPhase(tv, 'reveal2', { roundNumber: 1 });
     for (let i = 0; i < 3; i++) {
       await phonePages[i].waitForFunction(() => {
@@ -639,6 +670,71 @@ async function main() {
     const newView = await tvView(tv);
     assert(newView.players.every((p) => p.total === 0) && newView.history.length === 0, 'Neues Spiel setzt Gesamtstände und Verlauf zurück');
     ok('Neues Spiel startet bei Runde 1 mit 0 Punkten');
+
+    step('HILO-Diagonale: Richtungswahl am Handy und Zusammenschieben ohne Platzhalter');
+    for (let i = 0; i < 3; i++) await revealInitial(phonePages[i]);
+    await waitTvPhase(tv, 'playing', { roundNumber: 1 });
+    for (let i = 0; i < 3; i++) await waitPhonePhase(phonePages[i], 'playing');
+    const diagStart = await tvView(tv);
+    const diagCurId = diagStart.currentPlayerId;
+    const diagPhone = phonesById[diagCurId];
+    await diagPhone.waitForSelector('[data-pile="discard"]:not([disabled])', { timeout: 20000 });
+    // Diagonale 0-4-8 vorbereiten: 0 und 4 offen rot, 8 offen blau, Ablage oben rot.
+    await tv.evaluate(() => {
+      const s = window.__HILO_TV__.host.getState();
+      const p = s.players.filter((x) => x.id === s.currentPlayerId)[0];
+      p.grid[0] = { id: 'e2e-diag-0', color: 'red', value: 1 };
+      p.revealed[0] = true;
+      p.grid[4] = { id: 'e2e-diag-4', color: 'red', value: 2 };
+      p.revealed[4] = true;
+      p.grid[8] = { id: 'e2e-diag-8', color: 'blue', value: 3 };
+      p.revealed[8] = true;
+      if (!s.discardPile.length) s.discardPile.push({ id: 'e2e-diag-red', color: 'red', value: 5 });
+      else s.discardPile[s.discardPile.length - 1] = { id: 'e2e-diag-red', color: 'red', value: 5 };
+    });
+    await diagPhone.click('[data-pile="discard"]');
+    await diagPhone.waitForFunction(() => {
+      const h = window.__HILO_PHONE__;
+      const pv = h.getView();
+      return !!(pv && pv.pending && pv.pending.playerId === pv.selfId);
+    }, null, { timeout: 20000 });
+    await diagPhone.click('.cell[data-cell="8"]');
+    await tv.waitForFunction(() => {
+      const v = window.__HILO_TV__.getView();
+      return !!(v && v.pendingHilo && v.pendingHilo.cells.length === 3);
+    }, null, { timeout: 20000 });
+    assert((await tv.locator('.seat .cell.is-hilo-line').count()) === 3, 'TV hebt die Diagonale (3 Felder) hervor');
+    assert((await tv.locator('#poolCenter.is-hilo-choice').count()) === 1, 'TV zeigt den HILO-Richtungshinweis');
+    await diagPhone.waitForSelector('[data-dock="hilo-up"]', { timeout: 10000 });
+    await diagPhone.waitForSelector('[data-dock="hilo-left"]', { timeout: 10000 });
+    assert((await diagPhone.locator('.cell.is-hilo-line').count()) === 3, 'Handy hebt die Diagonale hervor');
+    await shot(tv, '15-tv-hilo-choice.png');
+    await shot(diagPhone, '16-phone-hilo-choice.png');
+    await diagPhone.click('[data-dock="hilo-left"]');
+    await tv.waitForFunction((prevId) => {
+      const v = window.__HILO_TV__.getView();
+      if (!v) return false;
+      return !v.pendingHilo && (v.phase !== 'playing' || v.currentPlayerId !== prevId);
+    }, diagCurId, { timeout: 30000 });
+    await tv.waitForFunction((id) => {
+      const v = window.__HILO_TV__.getView();
+      if (!v) return false;
+      const p = v.players.filter((x) => x.id === id)[0];
+      if (!p) return false;
+      return p.grid[2].state === 'empty' && p.grid[5].state === 'empty' && p.grid[8].state === 'empty' && p.grid[0].state !== 'empty' && p.grid[3].state !== 'empty' && p.grid[6].state !== 'empty';
+    }, diagCurId, { timeout: 20000 });
+    ok('Diagonale HILO: „Nach links“ gewählt, zwei volle Spalten, leere Felder ohne Platzhalter');
+    await tv.waitForTimeout(160);
+    await shot(tv, '17-tv-hilo-slide.png');
+    await tv.waitForTimeout(1200);
+    await diagPhone.waitForFunction((id) => {
+      const h = window.__HILO_PHONE__;
+      const pv = h.getView();
+      if (!pv) return false;
+      const p = pv.players.filter((x) => x.id === id)[0];
+      return !!(p && p.grid[2].state === 'empty' && p.grid[5].state === 'empty' && p.grid[8].state === 'empty' && p.grid[0].state !== 'empty');
+    }, diagCurId, { timeout: 15000 });
+    await shot(diagPhone, '18-phone-after-hilo.png');
 
     step('Konsolenfehler prüfen');
     if (errors.length > 0) {

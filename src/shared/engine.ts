@@ -30,8 +30,40 @@ export interface PendingAction {
   card: Card;
 }
 
+/** Direction in which the remaining cards slide after a HILO is cleared. */
+export type HiloDirection = 'up' | 'left';
+
+export interface HiloPending {
+  playerId: string;
+  /** Removed cells (ascending) of the completed line(s). Cards are still on the grid. */
+  cells: number[];
+  /** Cards of `cells`, aligned with the ascending cell order. */
+  cards: Card[];
+  lines: number[][];
+  diagonal: boolean;
+}
+
+export interface HiloMove {
+  from: number;
+  to: number;
+  card: Card;
+}
+
+export interface HiloWave {
+  /** Removed cells (ascending) before the slide. */
+  cells: number[];
+  /** Cards of `cells`, aligned with the ascending cell order. */
+  cards: Card[];
+  lines: number[][];
+  direction: HiloDirection;
+  /** Remaining cards that changed their cell during the slide. */
+  moves: HiloMove[];
+}
+
 export interface RoundPlayerResult {
   playerId: string;
+  /** Values of the cards left in the layout (cell order), for the score reveal. */
+  cardValues: number[];
   /** Sum of the cards left in the layout after the final HILO resolution. */
   raw: number;
   /** Round points after the ender multiplier. */
@@ -63,7 +95,9 @@ export type EventType =
   | 'takeDiscard'
   | 'swap'
   | 'discardReveal'
+  | 'hiloPending'
   | 'hilo'
+  | 'lastRound'
   | 'roundEnd'
   | 'nextRound'
   | 'newGame'
@@ -80,6 +114,12 @@ export interface GameEvent {
   /** Card that was replaced or revealed by an action. */
   replaced?: Card;
   cards?: Card[];
+  /** Lines that completed (cell indices per line). */
+  lines?: number[][];
+  /** Slide direction used for a HILO wave. */
+  direction?: HiloDirection;
+  /** Cards that slid to a new cell during a HILO wave. */
+  moves?: HiloMove[];
   final?: boolean;
 }
 
@@ -96,6 +136,8 @@ export interface GameState {
   starterId: string | null;
   currentPlayerId: string | null;
   pending: PendingAction | null;
+  /** Set while the actor of a diagonal HILO has to choose the slide direction. */
+  pendingHilo: HiloPending | null;
   finishing: { enderId: string; turnsLeft: number } | null;
   roundResult: RoundResult | null;
   history: RoundResult[];
@@ -118,7 +160,8 @@ export type GameAction =
   | { type: 'draw'; playerId: string }
   | { type: 'takeDiscard'; playerId: string }
   | { type: 'swap'; playerId: string; index: number }
-  | { type: 'discardReveal'; playerId: string; index: number };
+  | { type: 'discardReveal'; playerId: string; index: number }
+  | { type: 'resolveHilo'; playerId: string; direction: HiloDirection };
 
 /** Rows, columns, then both diagonals. */
 export const HILO_LINES: number[][] = [
@@ -150,6 +193,7 @@ export function createLobby(roomCode: string): GameState {
     starterId: null,
     currentPlayerId: null,
     pending: null,
+    pendingHilo: null,
     finishing: null,
     roundResult: null,
     history: [],
@@ -169,6 +213,9 @@ function emit(state: GameState, event: Omit<GameEvent, 'seq'>): GameEvent {
     card: event.card,
     replaced: event.replaced,
     cards: event.cards,
+    lines: event.lines,
+    direction: event.direction,
+    moves: event.moves,
     final: event.final,
   };
   state.events.push(full);
@@ -406,6 +453,7 @@ function beginRound(state: GameState, rng: Rng, roundNumber: number, type: 'star
   state.starterId = null;
   state.currentPlayerId = null;
   state.pending = null;
+  state.pendingHilo = null;
   state.finishing = null;
   state.roundResult = null;
 
@@ -468,6 +516,7 @@ export function newGame(state: GameState, rng: Rng): EngineResult {
 function checkTurn(state: GameState, playerId: string): EngineError | null {
   if (state.phase !== 'playing') return fail('wrong_phase', 'Gerade läuft kein Zug.');
   if (state.currentPlayerId !== playerId) return fail('not_your_turn', 'Du bist nicht am Zug.');
+  if (state.pendingHilo) return fail('hilo_choice', 'Wähle zuerst die Schieberichtung.');
   if (state.pending) return fail('pending', 'Du hast schon eine Karte genommen.');
   return null;
 }
@@ -498,20 +547,109 @@ export function findHiloLines(grid: (Card | null)[], revealed: boolean[]): numbe
   return found;
 }
 
+export type HiloLineKind = 'row' | 'col' | 'diag';
+
 export interface HiloOutcome {
   cells: number[];
   cards: Card[];
+  waves: HiloWave[];
+}
+
+export function hiloLineKind(line: number[]): HiloLineKind {
+  if (line[1] - line[0] === 1 && line[2] - line[1] === 1) return 'row';
+  if (line[1] - line[0] === 3 && line[2] - line[1] === 3) return 'col';
+  return 'diag';
+}
+
+export function hasDiagonalHilo(lines: number[][]): boolean {
+  let i = 0;
+  for (i = 0; i < lines.length; i++) {
+    if (hiloLineKind(lines[i]) === 'diag') return true;
+  }
+  return false;
 }
 
 /**
- * Removes every complete HILO line of this player at once. All removed cards go
- * to the discard pile sorted from high to low, so the lowest removed card ends
- * up on top. Empty cells stay empty.
+ * Automatic slide direction: cleared rows slide up (columns compact up),
+ * cleared columns slide left (rows compact left). A diagonal defaults to 'up'
+ * when there is nobody to choose (final reveal or a cascade).
  */
-export function resolveHilos(state: GameState, player: PlayerState, final?: boolean): HiloOutcome | null {
-  const lines = findHiloLines(player.grid, player.revealed);
-  if (lines.length === 0) return null;
+export function autoHiloDirection(lines: number[][]): HiloDirection {
+  let i = 0;
+  let hasRow = false;
+  for (i = 0; i < lines.length; i++) {
+    if (hiloLineKind(lines[i]) === 'row') hasRow = true;
+  }
+  if (hasRow) return 'up';
+  if (hasDiagonalHilo(lines)) return 'up';
+  return 'left';
+}
 
+/**
+ * Slides the remaining cards together in the chosen direction so no gaps stay
+ * between them. 'up' packs every column upward and removes empty columns;
+ * 'left' packs every row to the left and removes empty rows. Revealed flags
+ * travel with their cards (hidden cards can be moved too).
+ */
+export function compactGrid(grid: (Card | null)[], revealed: boolean[], direction: HiloDirection): { grid: (Card | null)[]; revealed: boolean[]; moves: HiloMove[] } {
+  const outGrid: (Card | null)[] = [null, null, null, null, null, null, null, null, null];
+  const outRevealed: boolean[] = [false, false, false, false, false, false, false, false, false];
+  const placed: { card: Card; from: number; to: number }[] = [];
+  let lineIdx = 0;
+  if (direction === 'up') {
+    let outCol = 0;
+    let col = 0;
+    for (col = 0; col < 3; col++) {
+      const stack: { card: Card; revealed: boolean; from: number }[] = [];
+      let r = 0;
+      for (r = 0; r < 3; r++) {
+        const from = r * 3 + col;
+        const card = grid[from];
+        if (card) stack.push({ card: card, revealed: !!revealed[from], from: from });
+      }
+      if (stack.length === 0) continue;
+      let k = 0;
+      for (k = 0; k < stack.length; k++) {
+        const to = k * 3 + outCol;
+        outGrid[to] = stack[k].card;
+        outRevealed[to] = stack[k].revealed;
+        placed.push({ card: stack[k].card, from: stack[k].from, to: to });
+      }
+      outCol++;
+    }
+  } else {
+    let outRow = 0;
+    let row = 0;
+    for (row = 0; row < 3; row++) {
+      const stack: { card: Card; revealed: boolean; from: number }[] = [];
+      let c = 0;
+      for (c = 0; c < 3; c++) {
+        const from = row * 3 + c;
+        const card = grid[from];
+        if (card) stack.push({ card: card, revealed: !!revealed[from], from: from });
+      }
+      if (stack.length === 0) continue;
+      let k = 0;
+      for (k = 0; k < stack.length; k++) {
+        const to = outRow * 3 + k;
+        outGrid[to] = stack[k].card;
+        outRevealed[to] = stack[k].revealed;
+        placed.push({ card: stack[k].card, from: stack[k].from, to: to });
+      }
+      outRow++;
+    }
+  }
+  const moves: HiloMove[] = [];
+  for (lineIdx = 0; lineIdx < placed.length; lineIdx++) {
+    if (placed[lineIdx].from !== placed[lineIdx].to) {
+      moves.push({ from: placed[lineIdx].from, to: placed[lineIdx].to, card: placed[lineIdx].card });
+    }
+  }
+  moves.sort(function (a, b) { return a.to - b.to; });
+  return { grid: outGrid, revealed: outRevealed, moves: moves };
+}
+
+function applyHiloWave(state: GameState, player: PlayerState, lines: number[][], direction: HiloDirection, final: boolean): HiloWave {
   const isRemoved: boolean[] = [false, false, false, false, false, false, false, false, false];
   let l = 0;
   for (l = 0; l < lines.length; l++) {
@@ -521,18 +659,21 @@ export function resolveHilos(state: GameState, player: PlayerState, final?: bool
     isRemoved[line[2]] = true;
   }
 
+  const cells: number[] = [];
+  const cards: Card[] = [];
   const picked: { card: Card; cell: number }[] = [];
   let i = 0;
   for (i = 0; i < GRID_SIZE; i++) {
     if (!isRemoved[i]) continue;
     const card = player.grid[i];
-    if (card) {
-      picked.push({ card: card, cell: i });
-      player.grid[i] = null;
-      player.revealed[i] = false;
-    }
+    if (!card) continue;
+    cells.push(i);
+    cards.push(card);
+    picked.push({ card: card, cell: i });
+    player.grid[i] = null;
+    player.revealed[i] = false;
   }
-  if (picked.length === 0) return null;
+  if (picked.length === 0) return { cells: [], cards: [], lines: lines, direction: direction, moves: [] };
 
   // Highest first, lowest last: the last pushed card is the top of the discard pile.
   picked.sort(function (a, b) {
@@ -547,15 +688,92 @@ export function resolveHilos(state: GameState, player: PlayerState, final?: bool
     state.discardPile.push(picked[k].card);
   }
 
-  const cells = picked.map(function (p) { return p.cell; }).sort(function (a, b) { return a - b; });
+  const comp = compactGrid(player.grid, player.revealed, direction);
+  player.grid = comp.grid;
+  player.revealed = comp.revealed;
+
   emit(state, {
     type: 'hilo',
     playerId: player.id,
     cells: cells,
-    cards: picked.map(function (p) { return p.card; }),
-    final: final ? true : false,
+    cards: cards,
+    lines: lines,
+    direction: direction,
+    moves: comp.moves,
+    final: !!final,
   });
-  return { cells: cells, cards: picked.map(function (p) { return p.card; }) };
+  return { cells: cells, cards: cards, lines: lines, direction: direction, moves: comp.moves };
+}
+
+/**
+ * Resolves every HILO wave of a player (including cascades that only appear
+ * after sliding). `chosen` is the player's pick for the first wave; cascades
+ * use the automatic direction.
+ */
+export function resolveHiloWaves(state: GameState, player: PlayerState, final?: boolean, chosen?: HiloDirection): HiloWave[] {
+  const waves: HiloWave[] = [];
+  let guard = 0;
+  let first = true;
+  while (guard < 16) {
+    guard++;
+    const lines = findHiloLines(player.grid, player.revealed);
+    if (lines.length === 0) break;
+    let dir: HiloDirection;
+    if (first && chosen) dir = chosen;
+    else dir = autoHiloDirection(lines);
+    first = false;
+    const wave = applyHiloWave(state, player, lines, dir, !!final);
+    if (wave.cells.length === 0) break;
+    waves.push(wave);
+  }
+  return waves;
+}
+
+/**
+ * Direct helper for tests and final reveals: removes every complete HILO line,
+ * sends the cards to the discard pile (lowest on top) and slides the remaining
+ * cards together. Actions with a diagonal line go through pendingHilo instead
+ * so the player can choose the direction.
+ */
+export function resolveHilos(state: GameState, player: PlayerState, final?: boolean, direction?: HiloDirection): HiloOutcome | null {
+  const waves = resolveHiloWaves(state, player, !!final, direction);
+  if (waves.length === 0) return null;
+  return { cells: waves[0].cells, cards: waves[0].cards, waves: waves };
+}
+
+/**
+ * After a swap or reveal: straight lines resolve automatically; a diagonal line
+ * pauses the turn until the actor picks the slide direction on the phone.
+ * Returns true when the turn must wait for that choice.
+ */
+function handleHiloAfterAction(state: GameState, player: PlayerState): boolean {
+  const lines = findHiloLines(player.grid, player.revealed);
+  if (lines.length === 0) return false;
+  if (!hasDiagonalHilo(lines)) {
+    resolveHiloWaves(state, player, false);
+    return false;
+  }
+  const isRemoved: boolean[] = [false, false, false, false, false, false, false, false, false];
+  let l = 0;
+  for (l = 0; l < lines.length; l++) {
+    isRemoved[lines[l][0]] = true;
+    isRemoved[lines[l][1]] = true;
+    isRemoved[lines[l][2]] = true;
+  }
+  const cells: number[] = [];
+  const cards: Card[] = [];
+  let i = 0;
+  for (i = 0; i < GRID_SIZE; i++) {
+    if (!isRemoved[i]) continue;
+    const card = player.grid[i];
+    if (card) {
+      cells.push(i);
+      cards.push(card);
+    }
+  }
+  state.pendingHilo = { playerId: player.id, cells: cells, cards: cards, lines: lines, diagonal: true };
+  emit(state, { type: 'hiloPending', playerId: player.id, cells: cells, cards: cards, lines: lines });
+  return true;
 }
 
 function finalizeRound(state: GameState): void {
@@ -563,7 +781,9 @@ function finalizeRound(state: GameState): void {
   const enderId = state.finishing.enderId;
   const enderIndex = findPlayerIndex(state, enderId);
 
-  // Reveal every remaining hidden card, then resolve resulting HILOs.
+  // Reveal every remaining hidden card, then resolve resulting HILOs
+  // (including the slide and any cascade; diagonals use the automatic direction).
+  state.pendingHilo = null;
   let p = 0;
   for (p = 0; p < state.players.length; p++) {
     const player = state.players[p];
@@ -571,7 +791,7 @@ function finalizeRound(state: GameState): void {
     for (i = 0; i < GRID_SIZE; i++) {
       if (player.grid[i]) player.revealed[i] = true;
     }
-    resolveHilos(state, player, true);
+    resolveHiloWaves(state, player, true);
   }
 
   const raw: number[] = state.players.map(function (pl) { return gridSum(pl); });
@@ -581,9 +801,15 @@ function finalizeRound(state: GameState): void {
   let i = 0;
   for (i = 0; i < state.players.length; i++) {
     const pl = state.players[i];
+    const cardValues: number[] = [];
+    let ci = 0;
+    for (ci = 0; ci < GRID_SIZE; ci++) {
+      if (pl.grid[ci]) cardValues.push((pl.grid[ci] as Card).value);
+    }
     totals[pl.id] = (state.totals[pl.id] || 0) + comp.eff[i];
     results.push({
       playerId: pl.id,
+      cardValues: cardValues,
       raw: raw[i],
       points: comp.eff[i],
       doubled: comp.doubled && i === enderIndex,
@@ -626,6 +852,7 @@ function finalizeRound(state: GameState): void {
   state.phase = gameOver ? 'gameOver' : 'roundEnd';
   state.currentPlayerId = null;
   state.pending = null;
+  state.pendingHilo = null;
   state.finishing = null;
   state.starterId = null;
   emit(state, { type: 'roundEnd', playerId: enderId });
@@ -642,8 +869,10 @@ function completeTurn(state: GameState, actor: PlayerState): void {
   let nextIdx = (idx + 1) % n;
 
   if (!state.finishing) {
+    let startedFinishing = false;
     if (hasNoHidden(actor)) {
       state.finishing = { enderId: actor.id, turnsLeft: n - 1 };
+      startedFinishing = true;
     }
     if (state.finishing) {
       while (state.finishing.turnsLeft > 0 && occupiedCount(state.players[nextIdx]) === 0) {
@@ -653,6 +882,9 @@ function completeTurn(state: GameState, actor: PlayerState): void {
       if (state.finishing.turnsLeft <= 0) {
         finalizeRound(state);
         return;
+      }
+      if (startedFinishing) {
+        emit(state, { type: 'lastRound', playerId: actor.id, name: actor.name });
       }
     }
     state.currentPlayerId = state.players[nextIdx].id;
@@ -723,6 +955,22 @@ export function applyAction(state: GameState, action: GameAction, rng?: Rng): En
     return { ok: true };
   }
 
+  if (action.type === 'resolveHilo') {
+    if (state.phase !== 'playing') return fail('wrong_phase', 'Gerade läuft kein Zug.');
+    const ph = state.pendingHilo;
+    if (!ph) return fail('no_hilo_choice', 'Es gibt keine offene HiLo-Auswahl.');
+    if (ph.playerId !== playerId) return fail('not_your_turn', 'Du bist nicht am Zug.');
+    if (action.direction !== 'up' && action.direction !== 'left') {
+      return fail('invalid_direction', 'Unbekannte Richtung.');
+    }
+    const chooser = findPlayer(state, playerId);
+    if (!chooser) return fail('player_not_found', 'Spieler nicht gefunden.');
+    state.pendingHilo = null;
+    resolveHiloWaves(state, chooser, false, action.direction);
+    completeTurn(state, chooser);
+    return { ok: true };
+  }
+
   if (action.type === 'draw' || action.type === 'takeDiscard') {
     const err = checkTurn(state, playerId);
     if (err) return err;
@@ -745,6 +993,7 @@ export function applyAction(state: GameState, action: GameAction, rng?: Rng): En
   if (action.type === 'swap') {
     if (state.phase !== 'playing') return fail('wrong_phase', 'Gerade läuft kein Zug.');
     if (state.currentPlayerId !== playerId) return fail('not_your_turn', 'Du bist nicht am Zug.');
+    if (state.pendingHilo) return fail('hilo_choice', 'Wähle zuerst die Schieberichtung.');
     if (!state.pending || state.pending.playerId !== playerId) {
       return fail('no_pending', 'Nimm zuerst eine Karte.');
     }
@@ -759,14 +1008,14 @@ export function applyAction(state: GameState, action: GameAction, rng?: Rng): En
     state.pending = null;
     state.discardPile.push(old);
     emit(state, { type: 'swap', playerId: player.id, cells: [index], card: held, replaced: old });
-    resolveHilos(state, player, false);
-    completeTurn(state, player);
+    if (!handleHiloAfterAction(state, player)) completeTurn(state, player);
     return { ok: true };
   }
 
   if (action.type === 'discardReveal') {
     if (state.phase !== 'playing') return fail('wrong_phase', 'Gerade läuft kein Zug.');
     if (state.currentPlayerId !== playerId) return fail('not_your_turn', 'Du bist nicht am Zug.');
+    if (state.pendingHilo) return fail('hilo_choice', 'Wähle zuerst die Schieberichtung.');
     if (!state.pending || state.pending.playerId !== playerId) {
       return fail('no_pending', 'Nimm zuerst eine Karte.');
     }
@@ -791,8 +1040,7 @@ export function applyAction(state: GameState, action: GameAction, rng?: Rng): En
       card: drawn,
       replaced: hidden,
     });
-    resolveHilos(state, player, false);
-    completeTurn(state, player);
+    if (!handleHiloAfterAction(state, player)) completeTurn(state, player);
     return { ok: true };
   }
 
@@ -824,6 +1072,11 @@ export function autoPlayOfflineTurn(state: GameState, rng?: Rng): EngineResult {
   const player = findPlayer(state, state.currentPlayerId);
   if (!player) return fail('no_current_player', 'Kein Spieler am Zug.');
   if (player.connected) return fail('player_online', 'Der Spieler ist verbunden.');
+  if (state.pendingHilo) {
+    if (state.pendingHilo.playerId !== player.id) return fail('hilo_choice', 'Wähle zuerst die Schieberichtung.');
+    emit(state, { type: 'auto', playerId: player.id, name: player.name });
+    return applyAction(state, { type: 'resolveHilo', playerId: player.id, direction: 'up' }, rng);
+  }
   if (state.pending) return fail('pending', 'Der Spieler hat schon eine Karte genommen.');
 
   emit(state, { type: 'auto', playerId: player.id, name: player.name });

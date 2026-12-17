@@ -2,6 +2,7 @@
 // Phones connect directly to this peer via WebRTC data channels.
 
 import {
+  EngineResult,
   GameAction,
   GameState,
   applyAction,
@@ -201,6 +202,10 @@ export function createHost(initialRoomCode: string | null, cb: HostCallbacks): H
   function sanitizeAction(raw: any, playerId: string): GameAction | null {
     if (!raw || typeof raw !== 'object') return null;
     const type = String(raw.type || '');
+    if (type === 'resolveHilo') {
+      if (raw.direction !== 'up' && raw.direction !== 'left') return null;
+      return { type: 'resolveHilo', playerId: playerId, direction: raw.direction };
+    }
     if (type === 'revealInitial') {
       const cells: number[] = [];
       if (raw.cells && typeof raw.cells.length === 'number' && raw.cells.length === 2) {
@@ -218,6 +223,85 @@ export function createHost(initialRoomCode: string | null, cb: HostCallbacks): H
     return null;
   }
 
+  function hostPlayerId(): string | null {
+    return state.players.length > 0 ? state.players[0].id : null;
+  }
+
+  function doStart(): EngineResult {
+    if (!canStartGame(state)) {
+      if (state.players.length < 2) return { ok: false, code: 'too_few_players', error: 'Ihr braucht mindestens 2 Spieler.' };
+      if (state.players.length > 6) return { ok: false, code: 'too_many_players', error: 'Es sind höchstens 6 Spieler.' };
+      return { ok: false, code: 'player_offline', error: 'Wartet, bis alle Spieler verbunden sind.' };
+    }
+    return startGame(state, Math.random);
+  }
+
+  function doNextRound(): EngineResult {
+    return nextRound(state, Math.random);
+  }
+
+  function doNewGame(): EngineResult {
+    return newGame(state, Math.random);
+  }
+
+  function doRemovePlayer(playerId: string): EngineResult {
+    const res = removeLobbyPlayer(state, playerId, true);
+    if (!res.ok) return res;
+    const conn = playerConns[playerId];
+    if (conn) {
+      const entry = findEntryByConn(conn);
+      if (entry) {
+        entry.playerId = null;
+        entry.welcomed = false;
+      }
+      delete playerConns[playerId];
+      try { conn.close(); } catch (e) { /* ignore */ }
+    }
+    return { ok: true };
+  }
+
+  function doAutoReveal(playerId: string): EngineResult {
+    return autoRevealForOfflinePlayer(state, playerId);
+  }
+
+  function doAutoPlay(): EngineResult {
+    return autoPlayOfflineTurn(state, Math.random);
+  }
+
+  function doAutoHilo(): EngineResult {
+    const ph = state.pendingHilo;
+    if (!ph) return { ok: false, code: 'no_hilo_choice', error: 'Es gibt keine offene HiLo-Auswahl.' };
+    return applyAction(state, { type: 'resolveHilo', playerId: ph.playerId, direction: 'up' }, Math.random);
+  }
+
+  function handleHostCommand(entry: ConnEntry, msg: any): void {
+    if (!entry.playerId) return;
+    const hostPid = hostPlayerId();
+    if (!hostPid || entry.playerId !== hostPid) {
+      send(entry, { t: 'error', code: 'not_host', message: 'Nur der Host steuert das Spiel.' });
+      return;
+    }
+    const command = String(msg.command || '');
+    let res: EngineResult;
+    if (command === 'start') res = doStart();
+    else if (command === 'nextRound') res = doNextRound();
+    else if (command === 'newGame') res = doNewGame();
+    else if (command === 'removePlayer') res = doRemovePlayer(String(msg.playerId || ''));
+    else if (command === 'autoReveal') res = doAutoReveal(String(msg.playerId || ''));
+    else if (command === 'autoPlay') res = doAutoPlay();
+    else if (command === 'autoHilo') res = doAutoHilo();
+    else {
+      send(entry, { t: 'error', code: 'bad_command', message: 'Unbekannter Befehl.' });
+      return;
+    }
+    if (!res.ok) {
+      send(entry, { t: 'error', code: res.code, message: res.error });
+      send(entry, { t: 'state', view: buildView(state, entry.playerId) });
+      return;
+    }
+    broadcast();
+  }
+
   function handleMessage(entry: ConnEntry, raw: any): void {
     const msg = safeParseMessage(raw) as any;
     if (!msg || typeof msg !== 'object') return;
@@ -228,6 +312,10 @@ export function createHost(initialRoomCode: string | null, cb: HostCallbacks): H
     }
     if (type === 'join') {
       handleJoin(entry, msg);
+      return;
+    }
+    if (type === 'host') {
+      handleHostCommand(entry, msg);
       return;
     }
     if (type === 'action') {
@@ -395,13 +483,7 @@ export function createHost(initialRoomCode: string | null, cb: HostCallbacks): H
 
   return {
     startGame: function (): void {
-      if (!canStartGame(state)) {
-        if (state.players.length < 2) cb.onError('Ihr braucht mindestens 2 Spieler.');
-        else if (state.players.length > 6) cb.onError('Es sind höchstens 6 Spieler.');
-        else cb.onError('Wartet, bis alle Spieler verbunden sind.');
-        return;
-      }
-      const res = startGame(state, Math.random);
+      const res = doStart();
       if (!res.ok) {
         cb.onError(res.error);
         return;
@@ -409,7 +491,7 @@ export function createHost(initialRoomCode: string | null, cb: HostCallbacks): H
       broadcast();
     },
     nextRound: function (): void {
-      const res = nextRound(state, Math.random);
+      const res = doNextRound();
       if (!res.ok) {
         cb.onError(res.error);
         return;
@@ -417,7 +499,7 @@ export function createHost(initialRoomCode: string | null, cb: HostCallbacks): H
       broadcast();
     },
     newGame: function (): void {
-      const res = newGame(state, Math.random);
+      const res = doNewGame();
       if (!res.ok) {
         cb.onError(res.error);
         return;
@@ -425,25 +507,15 @@ export function createHost(initialRoomCode: string | null, cb: HostCallbacks): H
       broadcast();
     },
     removePlayer: function (playerId: string): void {
-      const res = removeLobbyPlayer(state, playerId, true);
+      const res = doRemovePlayer(playerId);
       if (!res.ok) {
         cb.onError(res.error);
         return;
       }
-      const conn = playerConns[playerId];
-      if (conn) {
-        const entry = findEntryByConn(conn);
-        if (entry) {
-          entry.playerId = null;
-          entry.welcomed = false;
-        }
-        delete playerConns[playerId];
-        try { conn.close(); } catch (e) { /* ignore */ }
-      }
       broadcast();
     },
     autoRevealOffline: function (playerId: string): void {
-      const res = autoRevealForOfflinePlayer(state, playerId);
+      const res = doAutoReveal(playerId);
       if (!res.ok) {
         cb.onError(res.error);
         return;
@@ -451,7 +523,7 @@ export function createHost(initialRoomCode: string | null, cb: HostCallbacks): H
       broadcast();
     },
     autoPlayOffline: function (): void {
-      const res = autoPlayOfflineTurn(state, Math.random);
+      const res = doAutoPlay();
       if (!res.ok) {
         cb.onError(res.error);
         return;

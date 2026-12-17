@@ -46,7 +46,6 @@ async function revealInitial(phone) {
   await phone.waitForSelector('.cell.is-selectable[data-cell="0"]', { timeout: 30000 });
   await phone.click('.cell.is-selectable[data-cell="0"]');
   await phone.click('.cell.is-selectable[data-cell="1"]');
-  await phone.click('[data-dock="confirm"]');
 }
 
 async function buildRoom(browser, count, label) {
@@ -75,7 +74,16 @@ async function buildRoom(browser, count, label) {
   );
   await tv.waitForTimeout(350);
   await shot(tv, 'visual-tv-lobby-' + label + '.png');
-  await tv.click('#startBtn');
+  if (label === '2') {
+    // Host lobby on a tablet uses the full screen (two-column join/lobby layout).
+    await phones[0].setViewportSize({ width: 768, height: 1024 });
+    await phones[0].waitForTimeout(300);
+    await shot(phones[0], 'visual-phone-lobby-tablet.png');
+    await phones[0].setViewportSize({ width: 390, height: 844 });
+    await phones[0].waitForTimeout(200);
+  }
+  // The first joined player (phones[0]) is the host and starts on the phone.
+  await phones[0].click('#lobbyPanel [data-host-cmd="start"]');
   await tv.waitForFunction(
     () => {
       const v = window.__HILO_TV__.getView();
@@ -161,6 +169,27 @@ async function main() {
     const starterId = v2.currentPlayerId;
     const starterPhone = two.phones[v2.players.findIndex((p) => p.id === starterId)];
     await shot(starterPhone, 'visual-phone-game.png');
+    // Full-screen layouts on tablet portrait/landscape, landscape phone and a tiny phone.
+    const sizes = [
+      [768, 1024, 'tablet-portrait'],
+      [1180, 820, 'tablet-landscape'],
+      [844, 390, 'landscape-phone'],
+      [320, 568, 'small-phone'],
+    ];
+    for (const [w, h, name] of sizes) {
+      await starterPhone.setViewportSize({ width: w, height: h });
+      await starterPhone.waitForTimeout(350);
+      await shot(starterPhone, 'visual-phone-' + name + '.png');
+    }
+    await starterPhone.setViewportSize({ width: 390, height: 844 });
+    await starterPhone.waitForTimeout(300);
+
+    // Last-round warning overlay on the TV (preview hook, same markup as the
+    // real event). Wait until it auto-dismisses before continuing.
+    await two.tv.evaluate(() => window.__HILO_TV__.previewLastRound('Boris'));
+    await two.tv.waitForTimeout(700);
+    await shot(two.tv, 'visual-tv-last-round.png');
+    await two.tv.waitForFunction(() => document.getElementById('lastRound').hidden, null, { timeout: 8000 });
 
     // Prepare a HILO row for the current player: two open red cards and a blue
     // card in cell 2; the discard top becomes red. The phone takes the discard
@@ -191,14 +220,15 @@ async function main() {
     await shot(starterPhone, 'visual-phone-take-flight.png');
     await starterPhone.waitForTimeout(650);
     await shot(starterPhone, 'visual-phone-pending.png');
+    // Direct UX: one tap on cell 2 swaps the held red card in immediately.
     await starterPhone.click('.cell[data-cell="2"]');
-    await starterPhone.click('[data-dock="confirm"]');
     await two.tv.waitForFunction(
       (id) => {
         const v = window.__HILO_TV__.getView();
         if (!v || v.phase !== 'playing') return false;
         const p = v.players.filter((x) => x.id === id)[0];
-        return !!(p && p.grid[0].state === 'empty' && p.grid[1].state === 'empty' && p.grid[2].state === 'empty');
+        // Row 0..2 cleared, remaining cards slide up: cells 6..8 are now empty.
+        return !!(p && p.grid[6].state === 'empty' && p.grid[7].state === 'empty' && p.grid[8].state === 'empty' && p.grid[0].state !== 'empty');
       },
       starterId,
       { timeout: 20000 }
@@ -234,10 +264,8 @@ async function main() {
     for (let i = 0; i < selfNext.grid.length; i++) {
       if (selfNext.grid[i].state === 'hidden') { hiddenIdx = i; break; }
     }
+    // Direct UX: tapping the hidden card discards the drawn card and reveals it.
     await nextPhone.click('.cell[data-cell="' + hiddenIdx + '"]');
-    await nextPhone.waitForTimeout(220);
-    await shot(nextPhone, 'visual-phone-discard-ready.png');
-    await nextPhone.click('[data-pile="discard"]');
     await nextPhone.waitForTimeout(190);
     await shot(nextPhone, 'visual-phone-discard-flight.png');
     await nextPhone.waitForTimeout(950);
