@@ -1182,7 +1182,6 @@ function onPileTap(pile: string): void {
   selectedCells = [];
   renderBoard();
   renderDock();
-  renderTable();
 }
 
 function onCellTap(index: number): void {
@@ -1868,22 +1867,20 @@ function renderAll(): void {
 function handleDockAction(action: string | null): void {
   if (!view || !joined) return;
   if (action === 'mode-swap') {
-    if (drawMode !== 'swap') {
+    if (!actionLock && drawMode !== 'swap') {
       drawMode = 'swap';
       selectedCells = [];
       renderBoard();
       renderDock();
-      renderTable();
     }
     return;
   }
   if (action === 'mode-discard') {
-    if (drawMode !== 'discardReveal') {
+    if (!actionLock && drawMode !== 'discardReveal') {
       drawMode = 'discardReveal';
       selectedCells = [];
       renderBoard();
       renderDock();
-      renderTable();
     }
     return;
   }
