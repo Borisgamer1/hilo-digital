@@ -8,6 +8,7 @@ import {
   createLobby,
   findPlayer,
   findResumablePlayer,
+  finishStarterSpin,
   joinLobby,
   nextRound,
   removeLobbyPlayer,
@@ -51,9 +52,15 @@ function hiddenIndices(state: GameState, playerId: string): number[] {
 /** Plays only bot decisions; used for host + bots full-round and full-game runs. */
 function playBotPhase(state: GameState, rng: () => number, maxSteps: number): number {
   let steps = 0;
-  while (state.phase === 'reveal2' || state.phase === 'playing') {
+  while (state.phase === 'reveal2' || state.phase === 'spin' || state.phase === 'playing') {
     steps++;
     if (steps > maxSteps) throw new Error('Bots kamen nicht voran (Endlosschleife?)');
+    if (state.phase === 'spin') {
+      // Bots wait for the wheel; the host timer ends the spin phase.
+      expect(nextBotDecision(state)).toBeNull();
+      expect(finishStarterSpin(state).ok).toBe(true);
+      continue;
+    }
     expectOk(applyBotStep(state, rng));
   }
   return steps;
@@ -62,9 +69,14 @@ function playBotPhase(state: GameState, rng: () => number, maxSteps: number): nu
 /** One scripted human turn plus all bot turns until the round is over. */
 function playMixedRound(state: GameState, humanId: string, rng: () => number, maxSteps: number): number {
   let steps = 0;
-  while (state.phase === 'reveal2' || state.phase === 'playing') {
+  while (state.phase === 'reveal2' || state.phase === 'spin' || state.phase === 'playing') {
     steps++;
     if (steps > maxSteps) throw new Error('Gemischte Runde kam nicht voran');
+    if (state.phase === 'spin') {
+      expect(nextBotDecision(state)).toBeNull();
+      expect(finishStarterSpin(state).ok).toBe(true);
+      continue;
+    }
     const decision = nextBotDecision(state);
     if (decision) {
       expectOk(applyBotStep(state, rng));
@@ -286,6 +298,29 @@ describe('bots play complete rounds and games', () => {
         expect(nextRound(state, rng).ok).toBe(true);
       }
     }
+  });
+
+  it('spins the starter wheel for bots too and lets the winner start', () => {
+    const state = botsLobby(3);
+    const rng = createRng(31337);
+    expect(startGame(state, rng).ok).toBe(true);
+    // Bots reveal their two cards one by one; the last reveal starts the wheel.
+    expectOk(applyBotStep(state, rng));
+    expectOk(applyBotStep(state, rng));
+    expect(state.phase).toBe('reveal2');
+    expectOk(applyBotStep(state, rng));
+    expect(state.phase).toBe('spin');
+    expect(state.starterSpin).toBeTruthy();
+    expect(state.starterSpin!.order).toEqual(['p1', 'p2', 'p3']);
+    expect(state.starterId).toBe(state.starterSpin!.winnerId);
+    expect(state.currentPlayerId).toBeNull();
+    // No bot acts while the wheel is on screen.
+    expect(nextBotDecision(state)).toBeNull();
+    expect(applyBotStep(state, rng).ok).toBe(false);
+    expect(finishStarterSpin(state).ok).toBe(true);
+    expect(state.phase).toBe('playing');
+    expect(state.currentPlayerId).toBe(state.starterId);
+    expect(nextBotDecision(state)).toEqual({ playerId: state.starterId, kind: 'first' });
   });
 
   it('schedules and resolves a diagonal HILO for a bot', () => {

@@ -14,9 +14,11 @@ import {
   autoPlayOfflineTurn,
   autoRevealForOfflinePlayer,
   canStartGame,
+  STARTER_SPIN_MS,
   createLobby,
   findPlayer,
   findResumablePlayer,
+  finishStarterSpin,
   joinLobby,
   newGame,
   nextRound,
@@ -139,6 +141,9 @@ export function createHost(initialRoomCode: string | null, cb: HostCallbacks): H
   let botTimer: any = null;
   let botSig = '';
 
+  // Starter wheel: the host owns the result and the timing of the spin phase.
+  let spinTimer: any = null;
+
   function send(entry: ConnEntry, msg: HostToClient): void {
     try {
       entry.conn.send(msg);
@@ -174,7 +179,38 @@ export function createHost(initialRoomCode: string | null, cb: HostCallbacks): H
         // Ignore; close handler takes care of it.
       }
     }
+    scheduleSpinFinish();
     scheduleBots();
+  }
+
+  /**
+   * Keeps the authoritative spin phase on screen for STARTER_SPIN_MS, then
+   * hands the first turn to the wheel winner. No phone input is needed, so
+   * bot and offline rounds run exactly the same way.
+   */
+  function scheduleSpinFinish(): void {
+    if (closing) return;
+    if (state.phase !== 'spin') {
+      if (spinTimer) {
+        clearTimeout(spinTimer);
+        spinTimer = null;
+      }
+      return;
+    }
+    if (spinTimer) return;
+    const roundAtStart = state.roundNumber;
+    const winnerAtStart = state.starterId;
+    const totalMs = state.starterSpin && state.starterSpin.totalMs ? state.starterSpin.totalMs : STARTER_SPIN_MS;
+    spinTimer = setTimeout(function () {
+      spinTimer = null;
+      if (closing) return;
+      if (state.phase !== 'spin' || state.roundNumber !== roundAtStart || state.starterId !== winnerAtStart) {
+        scheduleSpinFinish();
+        return;
+      }
+      finishStarterSpin(state);
+      broadcast();
+    }, totalMs);
   }
 
   function detachEntry(entry: ConnEntry): void {
@@ -909,6 +945,7 @@ export function createHost(initialRoomCode: string | null, cb: HostCallbacks): H
     close: function (): void {
       closing = true;
       clearBotTimer();
+      if (spinTimer) { clearTimeout(spinTimer); spinTimer = null; }
       if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
       if (fallbackTimer) { clearTimeout(fallbackTimer); fallbackTimer = null; }
       if (relayTimer) { clearTimeout(relayTimer); relayTimer = null; }

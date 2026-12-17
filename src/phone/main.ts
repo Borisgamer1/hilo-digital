@@ -13,7 +13,8 @@ import {
   peerIdForRoom,
   safeParseMessage,
 } from '../shared/protocol';
-import { GameEvent, GRID_SIZE, HiloDirection, MAX_NAME_LENGTH, compactGrid } from '../shared/engine';
+import { GameEvent, GRID_SIZE, HiloDirection, MAX_NAME_LENGTH, STARTER_SPIN_INTRO_MS, StarterSpin, compactGrid } from '../shared/engine';
+import { buildWheelSvg, wheelColorForSeat } from '../shared/wheel';
 import { createSfx, SfxName, SfxPlayer } from '../shared/sfx';
 import {
   RelayConnection,
@@ -56,6 +57,7 @@ const tableStrip = byId<HTMLElement>('tableStrip');
 const board = byId<HTMLElement>('board');
 const dock = byId<HTMLElement>('dock');
 
+const spinLayer = byId<HTMLElement>('spinLayer');
 const resultSheet = byId<HTMLElement>('resultSheet');
 const reconnectOverlay = byId<HTMLElement>('reconnectOverlay');
 const toastEl = byId<HTMLElement>('toast');
@@ -154,6 +156,15 @@ let hiloChoiceTimer: number | null = null;
 let hiloPreviewDir: HiloDirection | null = null;
 const HILO_REMOVE_MS = 900;
 let lobbySig = '';
+
+let spinKey = '';
+let spinWinnerId = '';
+let spinLanded = false;
+let spinFinalRotation = 0;
+let spinTimers: number[] = [];
+let spinRaf = 0;
+let spinAnim: any = null;
+let spinHideTimer: number | null = null;
 
 let sheetTimer: number | null = null;
 let nextFlipDelays: { [cell: number]: number } = {};
@@ -1813,7 +1824,9 @@ function handlePhoneEvents(prev: GameView | null, next: GameView, events: GameEv
         vibrate(10);
       }
     } else if (ev.type === 'playStart') {
-      // "Du bist dran" is announced by the turn-change check below.
+      // The starter gets "Du bist dran" from the turn-change check below;
+      // everyone else gets a short note with the wheel result.
+      if (!isSelf && name) notify('info', name + ' beginnt', 'Glücksrad-Ergebnis', 2200);
     } else if (ev.type === 'draw') {
       if (isSelf) {
         playSfx('draw');
@@ -1890,6 +1903,243 @@ function handlePhoneEvents(prev: GameView | null, next: GameView, events: GameEv
     if (selfWon) {
       notify('win', winners.length > 1 ? 'Gleichstand' : 'Du gewinnst', winners.length > 1 ? 'Ihr teilt euch den Sieg' : 'Niedrigster Gesamtstand', 3600);
     }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Starter wheel (round start): mirrors the host-decided spin from the TV
+// ---------------------------------------------------------------------------
+
+function clearSpinTimers(): void {
+  let i = 0;
+  for (i = 0; i < spinTimers.length; i++) window.clearTimeout(spinTimers[i]);
+  spinTimers = [];
+  if (spinRaf) {
+    window.cancelAnimationFrame(spinRaf);
+    spinRaf = 0;
+  }
+  if (spinAnim) {
+    try { if (spinAnim.cancel) spinAnim.cancel(); } catch (e) { /* ignore */ }
+    spinAnim = null;
+  }
+}
+
+function hideSpinLayerNow(): void {
+  clearSpinTimers();
+  if (spinHideTimer !== null) {
+    window.clearTimeout(spinHideTimer);
+    spinHideTimer = null;
+  }
+  spinKey = '';
+  spinLanded = false;
+  spinLayer.classList.remove('is-on', 'is-winner', 'is-leaving');
+  spinLayer.innerHTML = '';
+  showEl(spinLayer, false);
+}
+
+function spinPointerSvg(): string {
+  return (
+    '<svg viewBox="0 0 76 92" width="76" height="92" aria-hidden="true" focusable="false">' +
+    '<path d="M6 4 L70 4 L38 86 Z" fill="#1c1006" opacity="0.55" transform="translate(0 5)"></path>' +
+    '<path d="M6 4 L70 4 L38 86 Z" fill="#e2b257" stroke="#4d3210" stroke-width="2.5"></path>' +
+    '<path d="M17 10 L59 10 L38 64 Z" fill="#f9e3a8" opacity="0.9"></path>' +
+    '<circle cx="38" cy="15" r="5" fill="#7a5219" opacity="0.75"></circle>' +
+    '</svg>'
+  );
+}
+
+function buildSpinLayerHtml(v: GameView, spin: StarterSpin): string {
+  const names: string[] = [];
+  let i = 0;
+  for (i = 0; i < v.players.length; i++) names.push(v.players[i].name);
+  const winner = viewPlayer(v, spin.winnerId);
+  const winnerName = winner ? winner.name : '';
+  const winnerColor = wheelColorForSeat(winner ? winner.seat : spin.winnerIndex);
+  const isSelfWinner = spin.winnerId === v.selfId;
+  const svg = buildWheelSvg(names, { winnerIndex: spin.winnerIndex, rotation: spin.rotation, idPrefix: 'phone-wheel' });
+  return (
+    '<div class="spin-backdrop"></div>' +
+    '<div class="spin-card">' +
+    '<div class="spin-kicker">Runde ' + String(v.roundNumber) + ' · Glücksrad</div>' +
+    '<div class="spin-arena" id="spinArena">' +
+    '<div class="spin-pointer" id="spinPointer">' + spinPointerSvg() + '</div>' +
+    '<div class="spin-disc" id="spinDisc">' + svg + '</div>' +
+    '<div class="spin-hub"><span>HiLo</span></div>' +
+    '</div>' +
+    '<div class="spin-result" id="spinResult">' +
+    '<div class="spin-result-bar" style="background-color:' + winnerColor + '"></div>' +
+    '<div class="spin-result-kicker">Startspieler</div>' +
+    '<div class="spin-result-line"><span class="spin-result-name">' + esc(winnerName) + '</span><span class="spin-result-word">beginnt</span></div>' +
+    '<div class="spin-result-note">' + (isSelfWinner ? 'Du beginnst – viel Glück!' : 'Viel Glück!') + '</div>' +
+    '</div>' +
+    '</div>' +
+    '<div class="spin-confetti" id="spinConfetti" aria-hidden="true"></div>'
+  );
+}
+
+function spawnSpinConfetti(v: GameView, spin: StarterSpin): void {
+  if (!motionOkPhone()) return;
+  const layer = document.getElementById('spinConfetti');
+  if (!layer || !(layer as any).animate) return;
+  const colors: string[] = ['#f7dc9a', '#e2b257', '#fff3d0', '#b8791d'];
+  let i = 0;
+  for (i = 0; i < v.players.length; i++) colors.push(wheelColorForSeat(i));
+  const count = 26;
+  for (i = 0; i < count; i++) {
+    const bit = document.createElement('i');
+    bit.className = 'spin-confetti-bit';
+    const w = 6 + Math.floor(Math.random() * 5);
+    const h = 8 + Math.floor(Math.random() * 7);
+    bit.style.backgroundColor = colors[i % colors.length];
+    bit.style.width = String(w) + 'px';
+    bit.style.height = String(h) + 'px';
+    bit.style.marginLeft = String(-w / 2) + 'px';
+    bit.style.marginTop = String(-h / 2) + 'px';
+    layer.appendChild(bit);
+    const ang = Math.random() * Math.PI * 2;
+    const dist = 110 + Math.random() * 190;
+    const dx = Math.cos(ang) * dist;
+    const dy = Math.sin(ang) * dist * 0.8 + 120;
+    const rot = Math.random() * 540 - 270;
+    const dur = 900 + Math.floor(Math.random() * 500);
+    const delay = Math.floor(Math.random() * 110);
+    const anim = (bit as any).animate(
+      [
+        { transform: 'translate(0px,0px) rotate(0deg) scale(0.5)', opacity: 0 },
+        { transform: 'translate(' + (dx * 0.55).toFixed(1) + 'px,' + (dy * 0.5 - 50).toFixed(1) + 'px) rotate(' + (rot * 0.5).toFixed(1) + 'deg) scale(1)', opacity: 1, offset: 0.32 },
+        { transform: 'translate(' + dx.toFixed(1) + 'px,' + dy.toFixed(1) + 'px) rotate(' + rot.toFixed(1) + 'deg) scale(0.86)', opacity: 0 },
+      ],
+      { duration: dur, delay: delay, easing: 'cubic-bezier(0.16, 0.62, 0.3, 1)', fill: 'both' }
+    );
+    phoneFinishFx(bit, anim, delay + dur + 80);
+  }
+}
+
+function landSpin(v: GameView, spin: StarterSpin): void {
+  if (spinLanded) return;
+  spinLanded = true;
+  spinLayer.classList.add('is-winner');
+  const disc = document.getElementById('spinDisc');
+  if (disc) disc.classList.add('is-winner');
+  const result = document.getElementById('spinResult');
+  if (result) result.classList.add('is-in');
+  const pointer = document.getElementById('spinPointer');
+  if (pointer) pointer.classList.add('is-winner');
+  playSfx('wheelWin');
+  vibrate([16, 34, 22]);
+  spawnSpinConfetti(v, spin);
+}
+
+function openSpin(v: GameView, spin: StarterSpin): void {
+  clearSpinTimers();
+  if (spinHideTimer !== null) {
+    window.clearTimeout(spinHideTimer);
+    spinHideTimer = null;
+  }
+  spinWinnerId = spin.winnerId;
+  spinFinalRotation = spin.rotation;
+  spinLanded = false;
+  spinLayer.innerHTML = buildSpinLayerHtml(v, spin);
+  spinLayer.classList.remove('is-on', 'is-winner', 'is-leaving');
+  showEl(spinLayer, true);
+  void spinLayer.offsetWidth;
+  spinLayer.classList.add('is-on');
+  const disc = document.getElementById('spinDisc');
+  const seg = 360 / Math.max(2, v.players.length);
+  const intro = motionOkPhone() ? STARTER_SPIN_INTRO_MS : 0;
+  const spinMs = motionOkPhone() ? spin.spinMs : 0;
+  const startSpin = function (): void {
+    if (spinKey === '' || !disc || !disc.isConnected) return;
+    if (!motionOkPhone() || !(disc as any).animate) {
+      disc.style.transform = 'rotate(' + String(spin.rotation) + 'deg)';
+      landSpin(v, spin);
+      return;
+    }
+    playSfx('wheelSpin');
+    const R = spin.rotation;
+    const kf = [
+      { transform: 'rotate(0deg)', easing: 'cubic-bezier(0.36, 0.02, 0.62, 0.36)' },
+      { transform: 'rotate(' + String(Math.round(R * 0.42 * 100) / 100) + 'deg)', offset: 0.34, easing: 'cubic-bezier(0.08, 0.52, 0.14, 1)' },
+      { transform: 'rotate(' + String(R) + 'deg)' },
+    ];
+    spinAnim = (disc as any).animate(kf, { duration: spinMs, easing: 'linear', fill: 'both' });
+    let lastAngle = 0;
+    let total = 0;
+    let lastTick = 0;
+    const endAt = Date.now() + spinMs + 90;
+    const frame = function (): void {
+      spinRaf = 0;
+      if (!disc.isConnected || spinKey === '') return;
+      const tr = window.getComputedStyle(disc).transform || '';
+      const m = /matrix\(([^)]+)\)/.exec(tr);
+      if (m) {
+        const parts = m[1].split(',');
+        const a = parseFloat(parts[0]);
+        const b = parseFloat(parts[1]);
+        if (!isNaN(a) && !isNaN(b)) {
+          let ang = Math.atan2(b, a) * 180 / Math.PI;
+          if (ang < 0) ang += 360;
+          let delta = ang - lastAngle;
+          if (delta < -180) delta += 360;
+          else if (delta > 180) delta -= 360;
+          if (delta > 0) {
+            total += delta;
+            const tick = Math.floor(total / seg);
+            if (tick > lastTick) {
+              lastTick = tick;
+              playSfx('tick');
+            }
+          }
+          lastAngle = ang;
+        }
+      }
+      if (Date.now() < endAt && !spinLanded) spinRaf = window.requestAnimationFrame(frame);
+    };
+    spinRaf = window.requestAnimationFrame(frame);
+    let landed = false;
+    const finish = function (): void {
+      if (landed) return;
+      landed = true;
+      if (spinRaf) {
+        window.cancelAnimationFrame(spinRaf);
+        spinRaf = 0;
+      }
+      if (spinKey !== '') landSpin(v, spin);
+    };
+    if (spinAnim && spinAnim.finished && spinAnim.finished.then) spinAnim.finished.then(finish, finish);
+    spinTimers.push(window.setTimeout(finish, spinMs + 140));
+  };
+  if (intro > 0) spinTimers.push(window.setTimeout(startSpin, intro));
+  else startSpin();
+}
+
+function closeSpin(): void {
+  clearSpinTimers();
+  if (spinHideTimer !== null) {
+    window.clearTimeout(spinHideTimer);
+    spinHideTimer = null;
+  }
+  if (spinLayer.hidden) return;
+  spinLayer.classList.remove('is-on');
+  spinLayer.classList.add('is-leaving');
+  spinHideTimer = window.setTimeout(function () {
+    spinHideTimer = null;
+    if (spinKey !== '') return;
+    spinLayer.classList.remove('is-leaving', 'is-winner');
+    spinLayer.innerHTML = '';
+    showEl(spinLayer, false);
+  }, 260);
+}
+
+function syncSpinLayer(v: GameView): void {
+  const spin = v.phase === 'spin' ? v.starterSpin : null;
+  const key = spin ? 'spin|' + String(v.roundNumber) + '|' + spin.winnerId : '';
+  if (key && key !== spinKey) {
+    spinKey = key;
+    openSpin(v, spin as StarterSpin);
+  } else if (!key && spinKey) {
+    spinKey = '';
+    closeSpin();
   }
 }
 
@@ -2060,6 +2310,9 @@ function selfSubtitle(self: PlayerView): string {
   if (view.phase === 'reveal2') {
     return self.initialRevealed === 0 ? 'Zwei Karten aufdecken' : 'Bereit';
   }
+  if (view.phase === 'spin') {
+    return 'Glücksrad dreht';
+  }
   if (view.phase === 'playing') {
     if (self.isCurrent) {
       if (view.pendingHilo) return hiloChoiceReady ? 'Richtung wählen' : 'HiLo!';
@@ -2087,9 +2340,12 @@ function renderSelf(): void {
   const totalChanged = lastSelfTotalShown !== null && lastSelfTotalShown !== self.total;
   lastSelfTotalShown = self.total;
   selfBar.className = 'self-bar' + (self.isCurrent ? ' is-turn' : '');
+  const showStart = self.isStarter && view.phase === 'playing';
   selfBar.innerHTML =
     '<div class="self-info">' +
-    '<div class="self-name">' + esc(self.name) + '</div>' +
+    '<div class="self-name"><span class="self-name-text">' + esc(self.name) + '</span>' +
+    (showStart ? '<span class="self-start-tag" title="Startspieler">' + iconSvg('crown') + '<span>Start</span></span>' : '') +
+    '</div>' +
     '<div class="self-sub">' + esc(selfSubtitle(self)) + '</div>' +
     '</div>' +
     '<div class="self-total"><span class="self-total-num">' + fmtNum(self.total) + '</span><span class="self-total-unit">Punkte</span></div>';
@@ -2115,8 +2371,10 @@ function renderOpps(): void {
   for (i = 0; i < others.length; i++) {
     const p = others[i];
     const hiloTurn = !!(view.pendingHilo && view.pendingHilo.playerId === p.id);
+    const isStarter = p.isStarter && view.phase === 'playing';
     html +=
-      '<div class="opp' + (p.isCurrent ? ' is-current' : '') + (hiloTurn ? ' is-hilo' : '') + (p.connected ? '' : ' is-offline') + '" data-player-id="' + esc(p.id) + '">' +
+      '<div class="opp' + (p.isCurrent ? ' is-current' : '') + (hiloTurn ? ' is-hilo' : '') + (isStarter ? ' is-starter' : '') + (p.connected ? '' : ' is-offline') + '" data-player-id="' + esc(p.id) + '">' +
+      (isStarter ? '<span class="opp-start" title="Startspieler" aria-label="Startspieler">' + iconSvg('crown') + '</span>' : '') +
       '<span class="opp-name">' + esc(p.name) + '</span><span class="opp-total">' + fmtNum(p.total) + '</span>' +
       '</div>';
   }
@@ -2410,6 +2668,11 @@ function renderDock(): void {
       waitHtml += '<div class="dock-actions">' + hostBtn('autoReveal:' + offlinePlayer.id, 'Für ' + offlinePlayer.name + ' aufdecken', 'eye', 'is-primary is-full') + '</div>';
     }
     setDock('reveal2-wait', waitHtml);
+    return;
+  }
+
+  if (view.phase === 'spin') {
+    setDock('spin', '<div class="dock-head"><div class="dock-title">Glücksrad</div><div class="dock-text">Startspieler wird ausgelost…</div></div>');
     return;
   }
 
@@ -2818,6 +3081,7 @@ function renderReconnect(): void {
 
 function renderAll(): void {
   if (!joined || !view) {
+    hideSpinLayerNow();
     renderJoinScreen();
     return;
   }
@@ -2831,6 +3095,7 @@ function renderAll(): void {
   if (view.phase === 'lobby') {
     gameScreen.classList.add('is-lobby');
     showEl(lobbyPanel, true);
+    hideSpinLayerNow();
     renderHeader();
     renderLobbyPanel();
     renderDock();
@@ -2865,6 +3130,7 @@ function renderAll(): void {
   renderTable();
   renderBoard();
   renderDock();
+  syncSpinLayer(view);
 
   if (view.phase === 'roundEnd' || view.phase === 'gameOver') {
     const key = view.phase + ':' + String(view.roundNumber);
@@ -3221,6 +3487,16 @@ function init(): void {
     getSfxStats: function () { return sfx.getStats(); },
     isHiloChoiceReady: function () { return hiloChoiceReady; },
     getHiloPreviewDir: function () { return hiloPreviewDir || ''; },
+    getSpinState: function () {
+      return {
+        key: spinKey,
+        visible: !spinLayer.hidden && !spinLayer.classList.contains('is-leaving'),
+        landed: spinLanded,
+        winnerId: spinWinnerId,
+        rotation: spinFinalRotation,
+        hasWinnerClass: spinLayer.classList.contains('is-winner'),
+      };
+    },
   };
 }
 

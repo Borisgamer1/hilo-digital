@@ -507,15 +507,66 @@ async function main() {
     await shot(phonePages[0], '06-phone-reveal2-card1.png');
     await revealInitial(phonePages[1]);
     await revealInitial(phonePages[2]);
+    await waitTvPhase(tv, 'spin', { roundNumber: 1 });
+    for (let i = 0; i < 3; i++) await waitPhonePhase(phonePages[i], 'spin');
+    // Mid-spin screenshots first: the spin lasts ~4.7 s and PNG encoding on the
+    // loaded test machine can take a moment.
+    await tv.waitForSelector('#wheelOverlay:not([hidden]) .wheel-label', { timeout: 8000 });
+    await tv.waitForTimeout(160);
+    await shot(phonePages[0], '06c-phone-wheel-spin.png');
+    await shot(tv, '06b-tv-wheel-spin.png');
+    const spinView = await tvView(tv);
+    assert(!!spinView.starterSpin, 'Host hat das Rad-Ergebnis bestimmt');
+    const spinTv = spinView.starterSpin;
+    assert(spinTv.winnerId === spinView.starterId, 'Rad-Gewinner ist der Startspieler');
+    const wheelNames = await tv.locator('#wheelOverlay .wheel-label').allTextContents();
+    assert(
+      wheelNames.length === 3 && spinView.players.every((p) => wheelNames.indexOf(p.name) >= 0),
+      'Rad zeigt alle Namen der Lobby (' + wheelNames.join(', ') + ')'
+    );
+    for (let i = 0; i < 3; i++) {
+      const pv = await phoneView(phonePages[i]);
+      assert(
+        !!pv.starterSpin && pv.starterSpin.winnerId === spinTv.winnerId && pv.starterSpin.rotation === spinTv.rotation && pv.starterSpin.spinMs === spinTv.spinMs && pv.starterId === spinView.starterId,
+        'Handy ' + (i + 1) + ' zeigt dasselbe Rad-Ergebnis wie der TV'
+      );
+      await phonePages[i].waitForSelector('#spinLayer:not([hidden]) .spin-disc', { timeout: 8000 });
+    }
+    await tv.waitForFunction(() => window.__HILO_TV__.getWheelState().landed, null, { timeout: 15000 });
+    for (let i = 0; i < 3; i++) {
+      await phonePages[i].waitForFunction(() => window.__HILO_PHONE__.getSpinState().landed, null, { timeout: 5000 });
+    }
+    await tv.waitForTimeout(620);
+    const winnerName = spinView.players.find((p) => p.id === spinTv.winnerId).name;
+    const tvResultText = (await tv.locator('#wheelOverlay .wheel-result').innerText()).replace(/\s+/g, ' ');
+    assert(tvResultText.indexOf(winnerName) >= 0 && tvResultText.indexOf('beginnt') >= 0, 'TV zeigt „' + winnerName + ' beginnt“ (' + tvResultText + ')');
+    for (let i = 0; i < 3; i++) {
+      const txt = (await phonePages[i].locator('#spinLayer .spin-result').innerText()).replace(/\s+/g, ' ');
+      assert(txt.indexOf(winnerName) >= 0 && txt.indexOf('beginnt') >= 0, 'Handy ' + (i + 1) + ' zeigt „' + winnerName + ' beginnt“ (' + txt + ')');
+    }
+    await shot(tv, '06d-tv-wheel-result.png');
+    const starterPhoneIdx = selfIds.indexOf(spinTv.winnerId);
+    await shot(phonePages[starterPhoneIdx >= 0 ? starterPhoneIdx : 0], '06e-phone-wheel-result.png');
+    ok('Glücksrad dreht mit ' + wheelNames.join(', ') + ' und landet auf ' + winnerName);
     await waitTvPhase(tv, 'playing', { roundNumber: 1 });
     for (let i = 0; i < 3; i++) await waitPhonePhase(phonePages[i], 'playing');
     const playView = await tvView(tv);
     assert(!!playView.starterId && playView.currentPlayerId === playView.starterId, 'Starter ist am Zug');
+    assert(playView.starterId === spinTv.winnerId, 'Rad-Gewinner beginnt die Runde');
     const starterPlayer = playView.players.find((p) => p.id === playView.starterId);
-    const sums = playView.players.map((p) => p.grid.reduce((s, c) => s + (c.state === 'open' && c.card ? c.card.value : 0), 0));
-    const maxSum = Math.max.apply(null, sums);
-    assert(sums[playView.players.findIndex((p) => p.id === playView.starterId)] === maxSum, 'Höchste Startsume beginnt (' + sums.join(', ') + ')');
-    ok('Startkarten aufgedeckt, Starter ' + starterPlayer.name + ' (Summen ' + sums.join(', ') + ')');
+    for (let i = 0; i < 3; i++) {
+      const mark = await phonePages[i].evaluate(() => ({
+        selfTag: !!document.querySelector('#selfBar .self-start-tag'),
+        oppStarter: Array.from(document.querySelectorAll('#opps .opp.is-starter')).map((el) => el.getAttribute('data-player-id')),
+        oppTags: document.querySelectorAll('#opps .opp-start').length,
+      }));
+      if (i === starterPhoneIdx) {
+        assert(mark.selfTag, 'Startspieler-Handy zeigt die Start-Markierung');
+      } else {
+        assert(!mark.selfTag && mark.oppStarter.length === 1 && mark.oppStarter[0] === playView.starterId && mark.oppTags === 1, 'Andere Handys markieren den Startspieler (' + JSON.stringify(mark) + ')');
+      }
+    }
+    ok('Startkarten aufgedeckt, Glücksrad bestimmt ' + starterPlayer.name + ' als Startspieler (Handy-Markierung stimmt)');
     const fsInfo = await phonePages[0].evaluate(() => {
       const b = document.getElementById('gameFsBtn');
       return {

@@ -13,7 +13,10 @@ import {
   HiloDirection,
   RoundPlayerResult,
   RoundResult,
+  STARTER_SPIN_INTRO_MS,
+  StarterSpin,
 } from '../shared/engine';
+import { buildWheelSvg, wheelColorForSeat } from '../shared/wheel';
 import { CellView, GameView, PlayerView } from '../shared/views';
 import {
   buildJoinUrl,
@@ -118,6 +121,7 @@ const discardStack = byId('discardStack');
 const discardCountEl = byId('discardCount');
 const poolCenter = byId('poolCenter');
 const fxLayer = byId('fxLayer');
+const wheelOverlay = byId('wheelOverlay');
 const statusbarEl = byId('statusbar');
 const statusRight = byId('statusRight');
 const turnIndicator = byId('turnIndicator');
@@ -1551,6 +1555,251 @@ function runActionAnimations(events: GameEvent[], beforeRects: TvRectMap): void 
 }
 
 // ---------------------------------------------------------------------------
+// Starter wheel (round start)
+// ---------------------------------------------------------------------------
+
+let wheelKey = '';
+let wheelWinnerId = '';
+let wheelFinalRotation = 0;
+let wheelLanded = false;
+let wheelTimers: any[] = [];
+let wheelRaf = 0;
+let wheelAnim: any = null;
+let wheelHideTimer: any = null;
+
+function clearWheelTimers(): void {
+  let i = 0;
+  for (i = 0; i < wheelTimers.length; i++) clearTimeout(wheelTimers[i]);
+  wheelTimers = [];
+  if (wheelRaf) {
+    try { cancelAnimationFrame(wheelRaf); } catch (e) { /* ignore */ }
+    wheelRaf = 0;
+  }
+  if (wheelAnim) {
+    try { if (wheelAnim.cancel) wheelAnim.cancel(); } catch (e) { /* ignore */ }
+    wheelAnim = null;
+  }
+}
+
+function hideWheelNow(): void {
+  clearWheelTimers();
+  if (wheelHideTimer) {
+    clearTimeout(wheelHideTimer);
+    wheelHideTimer = null;
+  }
+  wheelKey = '';
+  wheelLanded = false;
+  wheelOverlay.classList.remove('is-on', 'is-winner', 'is-leaving');
+  wheelOverlay.innerHTML = '';
+  showEl(wheelOverlay, false);
+}
+
+function wheelPointerSvg(): string {
+  return (
+    '<svg viewBox="0 0 76 92" width="76" height="92" aria-hidden="true" focusable="false">' +
+    '<path d="M6 4 L70 4 L38 86 Z" fill="#1c1006" opacity="0.55" transform="translate(0 5)"></path>' +
+    '<path d="M6 4 L70 4 L38 86 Z" fill="#e2b257" stroke="#4d3210" stroke-width="2.5"></path>' +
+    '<path d="M17 10 L59 10 L38 64 Z" fill="#f9e3a8" opacity="0.9"></path>' +
+    '<circle cx="38" cy="15" r="5" fill="#7a5219" opacity="0.75"></circle>' +
+    '</svg>'
+  );
+}
+
+function buildWheelOverlayHtml(v: GameView, spin: StarterSpin): string {
+  const names: string[] = [];
+  let i = 0;
+  for (i = 0; i < v.players.length; i++) names.push(v.players[i].name);
+  const winner = findPlayer(v, spin.winnerId);
+  const winnerName = winner ? winner.name : '';
+  const winnerColor = wheelColorForSeat(winner ? winner.seat : spin.winnerIndex);
+  const svg = buildWheelSvg(names, { winnerIndex: spin.winnerIndex, rotation: spin.rotation, idPrefix: 'tv-wheel' });
+  return (
+    '<div class="wheel-backdrop"></div>' +
+    '<div class="wheel-stage">' +
+    '<div class="wheel-kicker">Runde ' + String(v.roundNumber) + ' · Glücksrad</div>' +
+    '<div class="wheel-title">Wer beginnt?</div>' +
+    '<div class="wheel-arena" id="wheelArena">' +
+    '<div class="wheel-pointer" id="wheelPointer">' + wheelPointerSvg() + '</div>' +
+    '<div class="wheel-disc" id="wheelDisc">' + svg + '</div>' +
+    '<div class="wheel-hub"><span>HiLo</span></div>' +
+    '</div>' +
+    '<div class="wheel-result" id="wheelResult">' +
+    '<div class="wheel-result-bar" style="background-color:' + winnerColor + '"></div>' +
+    '<div class="wheel-result-kicker">Startspieler</div>' +
+    '<div class="wheel-result-line"><span class="wheel-result-name">' + esc(winnerName) + '</span><span class="wheel-result-word">beginnt</span></div>' +
+    '</div>' +
+    '</div>' +
+    '<div class="wheel-confetti" id="wheelConfetti" aria-hidden="true"></div>'
+  );
+}
+
+function spawnWheelConfetti(v: GameView, spin: StarterSpin): void {
+  if (!motionOk()) return;
+  const layer = byId('wheelConfetti');
+  if (!layer || !(layer as any).animate) return;
+  const colors: string[] = ['#f7dc9a', '#e2b257', '#fff3d0', '#b8791d'];
+  let i = 0;
+  for (i = 0; i < v.players.length; i++) colors.push(wheelColorForSeat(i));
+  const count = 46;
+  for (i = 0; i < count; i++) {
+    const bit = document.createElement('i');
+    bit.className = 'wheel-confetti-bit';
+    const w = 8 + Math.floor(Math.random() * 8);
+    const h = 12 + Math.floor(Math.random() * 10);
+    bit.style.backgroundColor = colors[i % colors.length];
+    bit.style.width = String(w) + 'px';
+    bit.style.height = String(h) + 'px';
+    bit.style.marginLeft = String(-w / 2) + 'px';
+    bit.style.marginTop = String(-h / 2) + 'px';
+    layer.appendChild(bit);
+    const ang = Math.random() * Math.PI * 2;
+    const dist = 220 + Math.random() * 420;
+    const dx = Math.cos(ang) * dist;
+    const dy = Math.sin(ang) * dist * 0.72 + 170;
+    const rot = Math.random() * 720 - 360;
+    const dur = 1100 + Math.floor(Math.random() * 650);
+    const delay = Math.floor(Math.random() * 140);
+    const anim = (bit as any).animate(
+      [
+        { transform: 'translate(0px,0px) rotate(0deg) scale(0.5)', opacity: 0 },
+        { transform: 'translate(' + (dx * 0.55).toFixed(1) + 'px,' + (dy * 0.5 - 90).toFixed(1) + 'px) rotate(' + (rot * 0.5).toFixed(1) + 'deg) scale(1)', opacity: 1, offset: 0.32 },
+        { transform: 'translate(' + dx.toFixed(1) + 'px,' + dy.toFixed(1) + 'px) rotate(' + rot.toFixed(1) + 'deg) scale(0.86)', opacity: 0 },
+      ],
+      { duration: dur, delay: delay, easing: 'cubic-bezier(0.16, 0.62, 0.3, 1)', fill: 'both' }
+    );
+    finishFx(bit, anim, delay + dur + 80);
+  }
+}
+
+function landWheel(v: GameView, spin: StarterSpin): void {
+  if (wheelLanded) return;
+  wheelLanded = true;
+  wheelOverlay.classList.add('is-winner');
+  const disc = byId('wheelDisc');
+  if (disc) disc.classList.add('is-winner');
+  const result = byId('wheelResult');
+  if (result) result.classList.add('is-in');
+  const pointer = byId('wheelPointer');
+  if (pointer) pointer.classList.add('is-winner');
+  playSfx('wheelWin');
+  spawnWheelConfetti(v, spin);
+}
+
+function openWheel(v: GameView, spin: StarterSpin): void {
+  clearWheelTimers();
+  if (wheelHideTimer) {
+    clearTimeout(wheelHideTimer);
+    wheelHideTimer = null;
+  }
+  wheelWinnerId = spin.winnerId;
+  wheelFinalRotation = spin.rotation;
+  wheelLanded = false;
+  wheelOverlay.innerHTML = buildWheelOverlayHtml(v, spin);
+  wheelOverlay.classList.remove('is-on', 'is-winner', 'is-leaving');
+  showEl(wheelOverlay, true);
+  forceReflow(wheelOverlay);
+  wheelOverlay.classList.add('is-on');
+  const disc = byId('wheelDisc');
+  const seg = 360 / Math.max(2, v.players.length);
+  const intro = motionOk() ? STARTER_SPIN_INTRO_MS : 0;
+  const spinMs = motionOk() ? spin.spinMs : 0;
+  const startSpin = function (): void {
+    if (wheelKey === '' || !disc || !disc.isConnected) return;
+    if (!motionOk() || !(disc as any).animate) {
+      disc.style.transform = 'rotate(' + String(spin.rotation) + 'deg)';
+      landWheel(v, spin);
+      return;
+    }
+    playSfx('wheelSpin');
+    const R = spin.rotation;
+    const kf = [
+      { transform: 'rotate(0deg)', easing: 'cubic-bezier(0.36, 0.02, 0.62, 0.36)' },
+      { transform: 'rotate(' + String(Math.round(R * 0.42 * 100) / 100) + 'deg)', offset: 0.34, easing: 'cubic-bezier(0.08, 0.52, 0.14, 1)' },
+      { transform: 'rotate(' + String(R) + 'deg)' },
+    ];
+    wheelAnim = (disc as any).animate(kf, { duration: spinMs, easing: 'linear', fill: 'both' });
+    // Tick sounds whenever a segment boundary passes the pointer.
+    let lastAngle = 0;
+    let total = 0;
+    let lastTick = 0;
+    const endAt = Date.now() + spinMs + 90;
+    const frame = function (): void {
+      wheelRaf = 0;
+      if (!disc.isConnected || wheelKey === '') return;
+      const tr = window.getComputedStyle(disc).transform || '';
+      const m = /matrix\(([^)]+)\)/.exec(tr);
+      if (m) {
+        const parts = m[1].split(',');
+        const a = parseFloat(parts[0]);
+        const b = parseFloat(parts[1]);
+        if (!isNaN(a) && !isNaN(b)) {
+          let ang = Math.atan2(b, a) * 180 / Math.PI;
+          if (ang < 0) ang += 360;
+          let delta = ang - lastAngle;
+          if (delta < -180) delta += 360;
+          else if (delta > 180) delta -= 360;
+          if (delta > 0) {
+            total += delta;
+            const tick = Math.floor(total / seg);
+            if (tick > lastTick) {
+              lastTick = tick;
+              playSfx('tick');
+            }
+          }
+          lastAngle = ang;
+        }
+      }
+      if (Date.now() < endAt && !wheelLanded) wheelRaf = requestAnimationFrame(frame);
+    };
+    wheelRaf = requestAnimationFrame(frame);
+    let landed = false;
+    const finish = function (): void {
+      if (landed) return;
+      landed = true;
+      if (wheelRaf) {
+        try { cancelAnimationFrame(wheelRaf); } catch (e) { /* ignore */ }
+        wheelRaf = 0;
+      }
+      if (wheelKey !== '') landWheel(v, spin);
+    };
+    if (wheelAnim && wheelAnim.finished && wheelAnim.finished.then) wheelAnim.finished.then(finish, finish);
+    wheelTimers.push(setTimeout(finish, spinMs + 140));
+  };
+  if (intro > 0) wheelTimers.push(setTimeout(startSpin, intro));
+  else startSpin();
+}
+
+function closeWheel(): void {
+  clearWheelTimers();
+  if (wheelHideTimer) {
+    clearTimeout(wheelHideTimer);
+    wheelHideTimer = null;
+  }
+  if (wheelOverlay.hidden) return;
+  wheelOverlay.classList.remove('is-on');
+  wheelOverlay.classList.add('is-leaving');
+  wheelHideTimer = setTimeout(function () {
+    wheelHideTimer = null;
+    if (wheelKey !== '') return;
+    wheelOverlay.classList.remove('is-leaving', 'is-winner');
+    wheelOverlay.innerHTML = '';
+    showEl(wheelOverlay, false);
+  }, 320);
+}
+
+function syncWheelOverlay(v: GameView): void {
+  const spin = v.phase === 'spin' ? v.starterSpin : null;
+  const key = spin ? 'spin|' + String(v.roundNumber) + '|' + spin.winnerId : '';
+  if (key && key !== wheelKey) {
+    wheelKey = key;
+    openWheel(v, spin as StarterSpin);
+  } else if (!key && wheelKey) {
+    wheelKey = '';
+    closeWheel();
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Topbar, statusbar
 // ---------------------------------------------------------------------------
 
@@ -1585,6 +1834,13 @@ function renderTurnIndicator(v: GameView): void {
         '<span class="turn-label">Startkarten</span>' +
         '<span class="turn-name">' + esc(who) + '</span>';
     }
+  } else if (v.phase === 'spin') {
+    // Do not name the winner here: the wheel still has to land.
+    key = 'spin|' + String(v.roundNumber);
+    html =
+      '<span class="turn-dot"></span>' +
+      '<span class="turn-label">Glücksrad</span>' +
+      '<span class="turn-name">läuft</span>';
   } else if (v.phase === 'playing' && v.currentPlayerId) {
     const cur = findPlayer(v, v.currentPlayerId);
     playerId = v.currentPlayerId;
@@ -2133,6 +2389,7 @@ function applyView(next: GameView): void {
   if (isLobby) {
     hideBanner();
     hideLastRound();
+    hideWheelNow();
     clearResultTimer();
     clearResultAnimations();
     if (tableBuilt) {
@@ -2151,6 +2408,7 @@ function applyView(next: GameView): void {
     const beforeSeatRects = tableBuilt ? captureSeatRects() : {};
     syncTable(next, newEvents);
     runActionAnimations(newEvents, beforeSeatRects);
+    syncWheelOverlay(next);
     let delay = 1000;
     if (hasHiloEvent(newEvents)) delay = 1900;
     else if (next.phase === 'roundEnd' || next.phase === 'gameOver') delay = 1050;
@@ -2220,6 +2478,16 @@ function renderDebug(): void {
         createdVoices: st.createdVoices,
         droppedVoices: st.droppedVoices,
         activeNodes: st.activeNodes,
+      };
+    },
+    getWheelState: function () {
+      return {
+        key: wheelKey,
+        visible: !wheelOverlay.hidden && !wheelOverlay.classList.contains('is-leaving'),
+        landed: wheelLanded,
+        winnerId: wheelWinnerId,
+        rotation: wheelFinalRotation,
+        hasWinnerClass: wheelOverlay.classList.contains('is-winner'),
       };
     },
   };

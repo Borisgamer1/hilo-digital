@@ -6,6 +6,7 @@ import {
   GameState,
   HiloPending,
   RoundResult,
+  StarterSpin,
   canStartGame,
   connectedCount,
   findPlayer,
@@ -61,6 +62,8 @@ export interface GameView {
   /** First joined player (seat 0); controls start / next round / new game from the phone. */
   hostId: string | null;
   starterId: string | null;
+  /** Set during the 'spin' phase: winner and rotation chosen by the host. */
+  starterSpin: StarterSpin | null;
   currentPlayerId: string | null;
   /** Set while the actor of a diagonal HILO picks the slide direction on the phone. */
   pendingHilo: PendingHiloView | null;
@@ -164,6 +167,16 @@ export function buildView(state: GameState, selfId: string | null): GameView {
     selfId: selfId,
     hostId: state.players.length > 0 ? state.players[0].id : null,
     starterId: state.starterId,
+    starterSpin: state.starterSpin
+      ? {
+          winnerId: state.starterSpin.winnerId,
+          order: state.starterSpin.order.slice(),
+          winnerIndex: state.starterSpin.winnerIndex,
+          rotation: state.starterSpin.rotation,
+          spinMs: state.starterSpin.spinMs,
+          totalMs: state.starterSpin.totalMs,
+        }
+      : null,
     currentPlayerId: state.currentPlayerId,
     pendingHilo: pendingHilo,
     finishing: state.finishing ? { enderId: state.finishing.enderId, turnsLeft: state.finishing.turnsLeft } : null,

@@ -3,14 +3,37 @@
 
 import { Card, Rng, buildDeck, cardColorIndex, shuffle } from './cards';
 import { computeRound } from './scoring';
+import { wheelRotationFor } from './wheel';
 
-export type Phase = 'lobby' | 'reveal2' | 'playing' | 'roundEnd' | 'gameOver';
+export type Phase = 'lobby' | 'reveal2' | 'spin' | 'playing' | 'roundEnd' | 'gameOver';
 
 export const MIN_PLAYERS = 2;
 export const MAX_PLAYERS = 6;
 export const MAX_NAME_LENGTH = 14;
 export const GRID_SIZE = 9;
 export const HILO_END_SCORE = 99;
+
+/** Total time the starter wheel stays on screen before play begins. */
+export const STARTER_SPIN_MS = 6200;
+/** Length of the wheel rotation itself (inside STARTER_SPIN_MS). */
+export const STARTER_SPIN_ROTATE_MS = 4400;
+/** Short intro before the wheel starts turning (TV/phone animation only). */
+export const STARTER_SPIN_INTRO_MS = 340;
+
+/** Server-decided result of the starter wheel; identical on TV and phones. */
+export interface StarterSpin {
+  winnerId: string;
+  /** Player ids in wheel/seat order. */
+  order: string[];
+  /** Index of the winner in `order`. */
+  winnerIndex: number;
+  /** Clockwise rotation from 0deg until the winner rests under the pointer. */
+  rotation: number;
+  /** Rotation animation length in ms. */
+  spinMs: number;
+  /** Total time of the spin phase before play starts, in ms. */
+  totalMs: number;
+}
 
 /** Bot names in seat order; borrowed from friendly kart-style COMs. */
 export const BOT_NAMES: string[] = [
@@ -108,6 +131,7 @@ export type EventType =
   | 'reconnect'
   | 'start'
   | 'initialReveal'
+  | 'starterSpin'
   | 'playStart'
   | 'draw'
   | 'takeDiscard'
@@ -140,6 +164,8 @@ export interface GameEvent {
   moves?: HiloMove[];
   /** True when these cards were already removed by an earlier hiloPending event. */
   alreadyRemoved?: boolean;
+  /** Starter wheel result (only on the starterSpin event). */
+  spin?: StarterSpin;
   final?: boolean;
 }
 
@@ -154,6 +180,8 @@ export interface GameState {
   discardPile: Card[];
   totals: { [playerId: string]: number };
   starterId: string | null;
+  /** Set during the 'spin' phase while the starter wheel is on screen. */
+  starterSpin: StarterSpin | null;
   currentPlayerId: string | null;
   pending: PendingAction | null;
   /** Set while the actor of a diagonal HILO has to choose the slide direction. */
@@ -211,6 +239,7 @@ export function createLobby(roomCode: string): GameState {
     discardPile: [],
     totals: {},
     starterId: null,
+    starterSpin: null,
     currentPlayerId: null,
     pending: null,
     pendingHilo: null,
@@ -237,6 +266,7 @@ function emit(state: GameState, event: Omit<GameEvent, 'seq'>): GameEvent {
     direction: event.direction,
     moves: event.moves,
     alreadyRemoved: event.alreadyRemoved,
+    spin: event.spin,
     final: event.final,
   };
   state.events.push(full);
@@ -515,6 +545,7 @@ function beginRound(state: GameState, rng: Rng, roundNumber: number, type: 'star
   state.roundNumber = roundNumber;
   state.phase = 'reveal2';
   state.starterId = null;
+  state.starterSpin = null;
   state.currentPlayerId = null;
   state.pending = null;
   state.pendingHilo = null;
@@ -913,7 +944,22 @@ function finalizeRound(state: GameState): void {
   state.pendingHilo = null;
   state.finishing = null;
   state.starterId = null;
+  state.starterSpin = null;
   emit(state, { type: 'roundEnd', playerId: enderId });
+}
+
+/**
+ * Ends the starter wheel phase: the winner chosen by the host starts the
+ * round. Called by the host after STARTER_SPIN_MS (or directly in tests).
+ */
+export function finishStarterSpin(state: GameState): EngineResult {
+  if (state.phase !== 'spin') return fail('wrong_phase', 'Das Glücksrad dreht gerade nicht.');
+  if (!state.starterId) return fail('no_starter', 'Kein Startspieler bestimmt.');
+  state.phase = 'playing';
+  state.currentPlayerId = state.starterId;
+  state.starterSpin = null;
+  emit(state, { type: 'playStart', playerId: state.starterId });
+  return { ok: true };
 }
 
 /**
@@ -990,25 +1036,32 @@ export function applyAction(state: GameState, action: GameAction, rng?: Rng): En
       if (initialRevealedCount(state.players[i]) !== 2) everyoneReady = false;
     }
     if (everyoneReady) {
-      let bestIdx = 0;
-      let bestSum = -Infinity;
-      for (i = 0; i < state.players.length; i++) {
-        const pl = state.players[i];
-        let sum = 0;
-        let c = 0;
-        for (c = 0; c < GRID_SIZE; c++) {
-          if (pl.grid[c] && pl.revealed[c]) sum += (pl.grid[c] as Card).value;
-        }
-        // Highest sum starts; ties go to the lower seat index (earlier joined).
-        if (sum > bestSum) {
-          bestSum = sum;
-          bestIdx = i;
-        }
-      }
-      state.starterId = state.players[bestIdx].id;
-      state.currentPlayerId = state.starterId;
-      state.phase = 'playing';
-      emit(state, { type: 'playStart', playerId: state.starterId });
+      // The starter wheel replaces the old "highest sum of the two open cards"
+      // rule. The host picks the winner once with its rng and publishes the
+      // exact result (winner + rotation) so TV and every phone show the same
+      // spin. The two-card reveal itself stays part of the round setup.
+      const count = state.players.length;
+      const order: string[] = [];
+      for (i = 0; i < count; i++) order.push(state.players[i].id);
+      const pick = Math.floor(rand() * count) % count;
+      const winnerIndex = pick < 0 ? 0 : pick;
+      const turns = 4 + (Math.floor(rand() * 3) % 3);
+      const seg = 360 / count;
+      const jitter = (rand() - 0.5) * seg * 0.44;
+      const rotation = Math.round(wheelRotationFor(winnerIndex, count, turns, jitter) * 100) / 100;
+      const spin: StarterSpin = {
+        winnerId: order[winnerIndex],
+        order: order,
+        winnerIndex: winnerIndex,
+        rotation: rotation,
+        spinMs: STARTER_SPIN_ROTATE_MS,
+        totalMs: STARTER_SPIN_MS,
+      };
+      state.starterId = spin.winnerId;
+      state.starterSpin = spin;
+      state.currentPlayerId = null;
+      state.phase = 'spin';
+      emit(state, { type: 'starterSpin', playerId: spin.winnerId, name: state.players[winnerIndex].name, spin: spin });
     }
     return { ok: true };
   }

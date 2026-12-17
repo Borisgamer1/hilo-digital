@@ -38,6 +38,8 @@ export type SfxName =
   | 'lastRound'
   | 'roundEnd'
   | 'tick'
+  | 'wheelSpin'
+  | 'wheelWin'
   | 'double'
   | 'win'
   | 'turn'
@@ -82,6 +84,8 @@ const LONG_CUES: { [key: string]: boolean } = {
   turn: true,
   win: true,
   rank: true,
+  wheelSpin: true,
+  wheelWin: true,
 };
 
 interface Voice {
@@ -669,6 +673,24 @@ export function createSfx(): SfxPlayer {
     } else if (name === 'tick') {
       noise(t, 0.014, 0.045, 'highpass', 3200, 3600, 0.6, 0.002, 0);
       tone('sine', 1380, 1080, t, 0.024, 0.042, 0.003, 0);
+    } else if (name === 'wheelSpin') {
+      // Airy whoosh under the turning wheel; ticks come from separate 'tick' cues.
+      noise(t, 1.3, 0.055, 'bandpass', 240, 1500, 1.15, 0.3, 0.16);
+      noise(t + 0.4, 1.05, 0.028, 'highpass', 1700, 3300, 0.7, 0.32, 0.12);
+      tone('triangle', 150, 235, t, 0.95, 0.022, 0.28, 0.12);
+      tone('sine', 75, 118, t, 0.95, 0.02, 0.28, 0.1);
+    } else if (name === 'wheelWin') {
+      // Winning landing: warm brass chord, bell and shimmer.
+      thump(t, 130, 50, 0.34, 0.23, 0.1);
+      noise(t, 0.07, 0.07, 'lowpass', 480, 230, 0.7, 0.004, 0.08);
+      brass(t, 293.66, 0.74, 0.07, 0.03, 0.34, 2900); // D4
+      brass(t, 440, 0.74, 0.062, 0.03, 0.34, 3100); // A4
+      brass(t, 587.33, 0.76, 0.058, 0.03, 0.34, 3300); // D5
+      brass(t + 0.13, 739.99, 0.72, 0.055, 0.03, 0.34, 3500); // F#5
+      brass(t + 0.26, 880, 0.86, 0.05, 0.03, 0.34, 3600); // A5
+      bell(t + 0.05, 1174.66, 1.08, 0.055, 0.34, true);
+      bell(t + 0.14, 1479.98, 0.92, 0.042, 0.3, true);
+      shimmer(t + 0.22, 0.95, 0.05, 0.3);
     } else if (name === 'double') {
       thump(t, 165, 50, 0.19, 0.25, 0.06);
       noise(t, 0.045, 0.09, 'bandpass', 1300, 800, 0.9, 0.004, 0.06);

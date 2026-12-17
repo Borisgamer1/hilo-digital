@@ -222,6 +222,7 @@ describe('createSfx voice management', () => {
     sfx.unlock();
     const names: SfxName[] = [
       'deal', 'hilo', 'hiloChoice', 'lastRound', 'roundEnd', 'double', 'turn', 'win', 'rank',
+      'wheelSpin', 'wheelWin',
       'click', 'draw', 'flip', 'place', 'take', 'swap', 'tick', 'warn', 'error',
     ];
     for (let i = 0; i < names.length; i++) sfx.play(names[i]);

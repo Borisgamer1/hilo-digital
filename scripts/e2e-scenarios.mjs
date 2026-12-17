@@ -60,6 +60,18 @@ export async function runExtraScenarios(h) {
   const hostId = await botHost.page.evaluate(() => window.__HILO_PHONE__.getSelfId());
   const botPhones = {};
   botPhones[hostId] = botHost.page;
+  await waitTvPhase(botTv.page, 'spin', { roundNumber: 1 });
+  await botTv.page.waitForSelector('#wheelOverlay:not([hidden]) .wheel-label', { timeout: 8000 });
+  const botSpin = await botTv.page.evaluate(() => {
+    const v = window.__HILO_TV__.getView();
+    return v.starterSpin ? { winnerId: v.starterSpin.winnerId, rotation: v.starterSpin.rotation, starterId: v.starterId, labels: document.querySelectorAll('#wheelOverlay .wheel-label').length } : null;
+  });
+  assert(!!botSpin && botSpin.labels === 3, 'Glücksrad zeigt Host und beide Bots (' + JSON.stringify(botSpin) + ')');
+  assert(botSpin.winnerId === botSpin.starterId, 'Rad-Gewinner ist Startspieler (Bots)');
+  await botTv.page.waitForTimeout(1400);
+  await shot(botTv.page, '19c-tv-wheel-bots.png');
+  const botSpinPhase = await botTv.page.evaluate(() => window.__HILO_TV__.getView().phase);
+  assert(botSpinPhase === 'spin', 'Phase bleibt während des Rads auf spin (' + botSpinPhase + ')');
   await waitTvPhase(botTv.page, 'playing', { roundNumber: 1 });
   await botHost.page.waitForFunction(() => {
     const v = window.__HILO_PHONE__.getView();
@@ -124,6 +136,25 @@ export async function runExtraScenarios(h) {
   await waitTvPhase(mixTv.page, 'reveal2', { roundNumber: 1 });
   await revealInitial(mixHost.page);
   await revealInitial(mixGuest.page);
+  await waitTvPhase(mixTv.page, 'spin', { roundNumber: 1 });
+  const mixSpin = await mixTv.page.evaluate(() => {
+    const v = window.__HILO_TV__.getView();
+    return v.starterSpin ? { winnerId: v.starterSpin.winnerId, starterId: v.starterId, rotation: v.starterSpin.rotation } : null;
+  });
+  assert(!!mixSpin && mixSpin.winnerId === mixSpin.starterId, 'Glücksrad bestimmt den Startspieler auch mit Bot');
+  for (const p of [mixHost.page, mixGuest.page]) {
+    await p.waitForFunction(() => {
+      const v = window.__HILO_PHONE__.getView();
+      return !!(v && v.phase === 'spin' && v.starterSpin);
+    }, null, { timeout: 10000 });
+  }
+  for (const p of [mixHost.page, mixGuest.page]) {
+    const sameSpin = await p.evaluate((w) => {
+      const v = window.__HILO_PHONE__.getView();
+      return !!(v && v.phase === 'spin' && v.starterSpin && v.starterSpin.winnerId === w && v.starterId === w);
+    }, mixSpin.winnerId);
+    assert(sameSpin, 'Handy zeigt dasselbe Rad-Ergebnis wie der TV');
+  }
   await waitTvPhase(mixTv.page, 'playing', { roundNumber: 1 });
   for (const p of [mixHost.page, mixGuest.page]) {
     await p.waitForFunction(() => {

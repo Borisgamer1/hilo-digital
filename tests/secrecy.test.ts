@@ -4,12 +4,13 @@ import {
   GameState,
   applyAction,
   createLobby,
+  finishStarterSpin,
   joinLobby,
   removeLobbyPlayer,
   setPlayerConnected,
 } from '../src/shared/engine';
 import { getPlayerView, getTvView } from '../src/shared/views';
-import { giveTurn, makePlayingGame, ok, setValues } from './helpers';
+import { giveTurn, makeGame, makePlayingGame, ok, setValues } from './helpers';
 
 function hiddenCardIds(state: GameState): string[] {
   const ids: string[] = [];
@@ -252,6 +253,39 @@ describe('secrecy: TV and phone views', () => {
         if (card) expect(tvIds).toContain(card.id);
       });
     });
+  });
+
+  it('shows the same host-decided starter wheel to the TV and every phone', () => {
+    const { state, rng } = makeGame(['Anna', 'Ben', 'Clara'], 77);
+    ok(applyAction(state, { type: 'revealInitial', playerId: 'p1', cells: [0, 1] }, rng));
+    ok(applyAction(state, { type: 'revealInitial', playerId: 'p2', cells: [0, 1] }, rng));
+    ok(applyAction(state, { type: 'revealInitial', playerId: 'p3', cells: [0, 1] }, rng));
+    expect(state.phase).toBe('spin');
+    const tv = getTvView(state);
+    const views = [getPlayerView(state, 'p1'), getPlayerView(state, 'p2'), getPlayerView(state, 'p3')];
+    expect(tv.starterSpin).toEqual(state.starterSpin);
+    expect(tv.starterId).toBe(state.starterSpin!.winnerId);
+    expect(tv.currentPlayerId).toBeNull();
+    expect(tv.players.filter(function (p) { return p.isStarter; }).map(function (p) { return p.id; })).toEqual([tv.starterId]);
+    views.forEach(function (v) {
+      expect(v.starterSpin).toEqual(tv.starterSpin);
+      expect(v.starterId).toBe(tv.starterId);
+      expect(v.phase).toBe('spin');
+      expect(v.players.filter(function (p) { return p.isStarter; }).map(function (p) { return p.id; })).toEqual([tv.starterId]);
+    });
+    // No hidden card leaks during the spin phase, and the spin result is public data only.
+    tv.players.forEach(function (p) {
+      p.grid.forEach(function (cell) {
+        if (cell.state === 'hidden') expect(cell.card).toBeUndefined();
+      });
+    });
+    expect(JSON.stringify(tv.starterSpin)).not.toContain('"color"');
+    ok(finishStarterSpin(state));
+    const tvPlay = getTvView(state);
+    expect(tvPlay.phase).toBe('playing');
+    expect(tvPlay.starterSpin).toBeNull();
+    expect(tvPlay.currentPlayerId).toBe(tvPlay.starterId);
+    expect(tvPlay.players.filter(function (p) { return p.isStarter; }).map(function (p) { return p.id; })).toEqual([tvPlay.starterId]);
   });
 
   it('marks disconnected players and keeps secrets intact', () => {

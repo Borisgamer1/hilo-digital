@@ -7,6 +7,7 @@ import {
   applyAction,
   createLobby,
   findPlayer,
+  finishStarterSpin,
   joinLobby,
   startGame,
 } from '../src/shared/engine';
@@ -67,7 +68,11 @@ export function makeGame(names: string[], seed?: number): { state: GameState; rn
   return { state: state, rng: rng };
 }
 
-/** Lets every player reveal cells 0 and 1. Assumes the game is in reveal2. */
+/**
+ * Lets every player reveal cells 0 and 1 and finishes the starter wheel.
+ * Assumes the game is in reveal2. The last reveal enters the 'spin' phase;
+ * finishStarterSpin mirrors the host timer that starts play.
+ */
 export function revealAll(state: GameState, rng: Rng): void {
   const ids = state.players.map(function (p) { return p.id; });
   let i = 0;
@@ -75,7 +80,13 @@ export function revealAll(state: GameState, rng: Rng): void {
     const res = applyAction(state, { type: 'revealInitial', playerId: ids[i], cells: [0, 1] }, rng);
     expect(res.ok).toBe(true);
   }
+  expect(state.phase).toBe('spin');
+  expect(state.starterId).toBeTruthy();
+  expect(state.starterSpin).toBeTruthy();
+  expect(finishStarterSpin(state).ok).toBe(true);
   expect(state.phase).toBe('playing');
+  expect(state.currentPlayerId).toBe(state.starterId);
+  expect(state.starterSpin).toBeNull();
 }
 
 export function makePlayingGame(names: string[], seed?: number): { state: GameState; rng: Rng } {

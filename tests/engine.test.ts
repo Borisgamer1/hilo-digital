@@ -9,9 +9,13 @@ import {
   autoRevealForOfflinePlayer,
   canStartGame,
   compactGrid,
+  STARTER_SPIN_INTRO_MS,
+  STARTER_SPIN_MS,
+  STARTER_SPIN_ROTATE_MS,
   createLobby,
   findHiloLines,
   findPlayer,
+  finishStarterSpin,
   gridSum,
   hasDiagonalHilo,
   hasNoHidden,
@@ -175,7 +179,27 @@ describe('dealing and round setup', () => {
 // Initial reveal and start player
 // ---------------------------------------------------------------------------
 
-describe('initial reveal and start player', () => {
+describe('initial reveal and starter wheel', () => {
+  function fixedRng(values: number[]): () => number {
+    let i = 0;
+    return function (): number {
+      const v = i < values.length ? values[i] : 0.5;
+      i++;
+      return v;
+    };
+  }
+
+  function resetForSpin(state: GameState): void {
+    state.phase = 'reveal2';
+    state.starterId = null;
+    state.starterSpin = null;
+    state.currentPlayerId = null;
+    state.players.forEach(function (p) {
+      let k = 0;
+      for (k = 0; k < 9; k++) p.revealed[k] = false;
+    });
+  }
+
   it('requires exactly two distinct hidden cells and keeps the phase until everyone is ready', () => {
     const { state, rng } = makeGame(['Anna', 'Ben']);
     ok(applyAction(state, { type: 'revealInitial', playerId: 'p1', cells: [0, 1] }, rng));
@@ -189,10 +213,12 @@ describe('initial reveal and start player', () => {
     expect(again.ok).toBe(false);
     if (!again.ok) expect(again.code).toBe('already_revealed');
     ok(applyAction(state, { type: 'revealInitial', playerId: 'p2', cells: [0, 1] }, rng));
-    expect(state.phase).toBe('playing');
+    expect(state.phase).toBe('spin');
     const wrongPhase = applyAction(state, { type: 'revealInitial', playerId: 'p1', cells: [2, 3] }, rng);
     expect(wrongPhase.ok).toBe(false);
     if (!wrongPhase.ok) expect(wrongPhase.code).toBe('wrong_phase');
+    ok(finishStarterSpin(state));
+    expect(state.phase).toBe('playing');
   });
 
   it('rejects malformed reveal choices', () => {
@@ -207,53 +233,131 @@ describe('initial reveal and start player', () => {
     expect(noPlayer.ok).toBe(false);
   });
 
-  it('starts the game when the last player has revealed two cards', () => {
+  it('spins the starter wheel after the last reveal, then starts play with the wheel winner', () => {
     const { state, rng } = makeGame(['Anna', 'Ben']);
     ok(applyAction(state, { type: 'revealInitial', playerId: 'p1', cells: [4, 8] }, rng));
     expect(state.phase).toBe('reveal2');
     expect(state.currentPlayerId).toBeNull();
     ok(applyAction(state, { type: 'revealInitial', playerId: 'p2', cells: [2, 6] }, rng));
-    expect(state.phase).toBe('playing');
+    // The wheel decides the starter: phase is 'spin', nobody may act yet.
+    expect(state.phase).toBe('spin');
     expect(state.starterId).toBeTruthy();
+    expect(state.currentPlayerId).toBeNull();
+    const spin = state.starterSpin!;
+    expect(spin).toBeTruthy();
+    expect(spin.winnerId).toBe(state.starterId);
+    expect(spin.order).toEqual(['p1', 'p2']);
+    expect(spin.order[spin.winnerIndex]).toBe(spin.winnerId);
+    expect(spin.spinMs).toBe(STARTER_SPIN_ROTATE_MS);
+    expect(spin.totalMs).toBe(STARTER_SPIN_MS);
+    expect(STARTER_SPIN_INTRO_MS).toBeGreaterThan(0);
+    const spinEvents = state.events.filter(function (e) { return e.type === 'starterSpin'; });
+    expect(spinEvents).toHaveLength(1);
+    expect(spinEvents[0].playerId).toBe(spin.winnerId);
+    expect(spinEvents[0].spin).toEqual(spin);
+    expect(state.events.some(function (e) { return e.type === 'playStart'; })).toBe(false);
+    // No turn actions are possible while the wheel is on screen.
+    const early = applyAction(state, { type: 'draw', playerId: 'p1' }, rng);
+    expect(early.ok).toBe(false);
+    if (!early.ok) expect(early.code).toBe('wrong_phase');
+    // The host timer ends the spin and hands the first turn to the winner.
+    ok(finishStarterSpin(state));
+    expect(state.phase).toBe('playing');
     expect(state.currentPlayerId).toBe(state.starterId);
+    expect(state.starterSpin).toBeNull();
+    const playStart = state.events.filter(function (e) { return e.type === 'playStart'; });
+    expect(playStart).toHaveLength(1);
+    expect(playStart[0].playerId).toBe(state.starterId);
+    const again = finishStarterSpin(state);
+    expect(again.ok).toBe(false);
+    if (!again.ok) expect(again.code).toBe('wrong_phase');
   });
 
-  it('picks the player with the highest sum of the two open cards as starter', () => {
-    const { state, rng } = makeGame(['Anna', 'Ben', 'Clara']);
-    // Anna: 2+3=5, Ben: 6+5=11, Clara: 10+0=10
-    const a = safeCards([2, 3, 1, 1, 1, 1, 1, 1, 1]);
-    const b = safeCards([6, 5, 1, 1, 1, 1, 1, 1, 1]);
-    const cl = safeCards([10, 0, 1, 1, 1, 1, 1, 1, 1]);
-    setGrid(state, 'p1', a, []);
-    setGrid(state, 'p2', b, []);
-    setGrid(state, 'p3', cl, []);
-    ok(applyAction(state, { type: 'revealInitial', playerId: 'p2', cells: [0, 1] }, rng));
-    ok(applyAction(state, { type: 'revealInitial', playerId: 'p1', cells: [0, 1] }, rng));
+  it('lets the wheel pick the starter instead of the highest sum of the two open cards', () => {
+    const { state } = makeGame(['Anna', 'Ben', 'Clara']);
+    // Ben has by far the highest open sum, but the wheel (host rng) picks Clara.
+    setGrid(state, 'p1', safeCards([2, 3, 1, 1, 1, 1, 1, 1, 1]), []); // 5
+    setGrid(state, 'p2', safeCards([6, 5, 1, 1, 1, 1, 1, 1, 1]), []); // 11
+    setGrid(state, 'p3', safeCards([10, 0, 1, 1, 1, 1, 1, 1, 1]), []); // 10
+    const pickClara = fixedRng([0.9, 0.4, 0.5]); // index 2, 5 full turns, no jitter
+    ok(applyAction(state, { type: 'revealInitial', playerId: 'p2', cells: [0, 1] }, pickClara));
+    ok(applyAction(state, { type: 'revealInitial', playerId: 'p1', cells: [0, 1] }, pickClara));
     expect(state.phase).toBe('reveal2');
-    ok(applyAction(state, { type: 'revealInitial', playerId: 'p3', cells: [0, 1] }, rng));
-    expect(state.starterId).toBe('p2');
-    expect(state.currentPlayerId).toBe('p2');
+    ok(applyAction(state, { type: 'revealInitial', playerId: 'p3', cells: [0, 1] }, pickClara));
+    expect(state.phase).toBe('spin');
+    expect(state.starterId).toBe('p3');
+    expect(state.currentPlayerId).toBeNull();
+    const spin = state.starterSpin!;
+    expect(spin.winnerId).toBe('p3');
+    expect(spin.winnerIndex).toBe(2);
+    expect(spin.order).toEqual(['p1', 'p2', 'p3']);
+    // 3 segments of 120deg, centre of segment 2 = 300deg; 5 turns + 60deg landing.
+    expect(spin.rotation).toBe(1860);
+    ok(finishStarterSpin(state));
+    expect(state.currentPlayerId).toBe('p3');
+
+    // A different host rng picks Anna even though Ben still has the highest sum.
+    const { state: state2 } = makeGame(['Anna', 'Ben', 'Clara']);
+    setGrid(state2, 'p1', safeCards([2, 3, 1, 1, 1, 1, 1, 1, 1]), []);
+    setGrid(state2, 'p2', safeCards([6, 5, 1, 1, 1, 1, 1, 1, 1]), []);
+    setGrid(state2, 'p3', safeCards([10, 0, 1, 1, 1, 1, 1, 1, 1]), []);
+    const pickAnna = fixedRng([0.05, 0.0, 0.5]); // index 0, 4 full turns, no jitter
+    ok(applyAction(state2, { type: 'revealInitial', playerId: 'p1', cells: [0, 1] }, pickAnna));
+    ok(applyAction(state2, { type: 'revealInitial', playerId: 'p2', cells: [0, 1] }, pickAnna));
+    ok(applyAction(state2, { type: 'revealInitial', playerId: 'p3', cells: [0, 1] }, pickAnna));
+    expect(state2.starterId).toBe('p1');
+    expect(state2.starterSpin!.winnerIndex).toBe(0);
+    expect(state2.starterSpin!.rotation).toBe(4 * 360 + 360 - 60); // 1740
   });
 
-  it('breaks a tie for the highest sum in favour of the lower seat index', () => {
-    const { state, rng } = makeGame(['Anna', 'Ben', 'Clara']);
-    setGrid(state, 'p1', safeCards([2, 3, 0, 0, 0, 0, 0, 0, 0]), []);
-    setGrid(state, 'p2', safeCards([6, 4, 0, 0, 0, 0, 0, 0, 0]), []);
-    setGrid(state, 'p3', safeCards([10, 0, 0, 0, 0, 0, 0, 0, 0]), []); // 10 as well
-    ok(applyAction(state, { type: 'revealInitial', playerId: 'p1', cells: [0, 1] }, rng));
-    ok(applyAction(state, { type: 'revealInitial', playerId: 'p2', cells: [0, 1] }, rng));
-    ok(applyAction(state, { type: 'revealInitial', playerId: 'p3', cells: [0, 1] }, rng));
-    // Ben and Clara tie at 10; the lower seat index (Ben, p2) starts.
-    expect(state.starterId).toBe('p2');
-  });
-
-  it('handles negative initial sums (highest still starts)', () => {
-    const { state, rng } = makeGame(['Anna', 'Ben']);
-    setGrid(state, 'p1', safeCards([-1, -1, 0, 0, 0, 0, 0, 0, 0]), []); // -2
-    setGrid(state, 'p2', safeCards([-1, 0, 0, 0, 0, 0, 0, 0, 0]), []); // -1
-    ok(applyAction(state, { type: 'revealInitial', playerId: 'p1', cells: [0, 1] }, rng));
-    ok(applyAction(state, { type: 'revealInitial', playerId: 'p2', cells: [0, 1] }, rng));
-    expect(state.starterId).toBe('p2');
+  it('picks every player fairly and always lands inside the winner segment', () => {
+    const idCount = [2, 3, 4, 5, 6];
+    let ci = 0;
+    for (ci = 0; ci < idCount.length; ci++) {
+      const n = idCount[ci];
+      const names: string[] = [];
+      let k = 0;
+      for (k = 0; k < n; k++) names.push('Spieler ' + String(k + 1));
+      const { state } = makeGame(names, 55 + n);
+      const trials = 300;
+      const counts: number[] = [];
+      let c = 0;
+      for (c = 0; c < n; c++) counts.push(0);
+      const seg = 360 / n;
+      let t = 0;
+      for (t = 0; t < trials; t++) {
+        resetForSpin(state);
+        const r = createRng(9000 + n * 1000 + t);
+        let p = 0;
+        for (p = 0; p < n; p++) {
+          ok(applyAction(state, { type: 'revealInitial', playerId: state.players[p].id, cells: [p % 3, 3 + (p % 3)] }, r));
+        }
+        expect(state.phase).toBe('spin');
+        const spin = state.starterSpin!;
+        expect(spin.order).toEqual(state.players.map(function (pl) { return pl.id; }));
+        expect(spin.winnerIndex).toBeGreaterThanOrEqual(0);
+        expect(spin.winnerIndex).toBeLessThan(n);
+        expect(spin.winnerId).toBe(spin.order[spin.winnerIndex]);
+        expect(state.starterId).toBe(spin.winnerId);
+        // 4 to 6 full turns, rotating clockwise only.
+        expect(spin.rotation).toBeGreaterThanOrEqual(4 * 360);
+        expect(spin.rotation).toBeLessThanOrEqual(7 * 360);
+        // The pointer at the top rests well inside the winning segment.
+        let offset = (spin.winnerIndex * seg + seg / 2 + spin.rotation) % 360;
+        if (offset > 180) offset -= 360;
+        expect(Math.abs(offset)).toBeLessThanOrEqual(seg * 0.23);
+        counts[spin.winnerIndex]++;
+        ok(finishStarterSpin(state));
+        expect(state.currentPlayerId).toBe(spin.winnerId);
+      }
+      // Every player can win, and no player is favoured noticeably.
+      const expected = trials / n;
+      for (c = 0; c < n; c++) {
+        expect(counts[c]).toBeGreaterThan(0);
+        expect(counts[c]).toBeGreaterThan(expected * 0.55);
+        expect(counts[c]).toBeLessThan(expected * 1.45);
+      }
+    }
   });
 });
 
@@ -1271,6 +1375,7 @@ describe('round progression and game over', () => {
     expect(g.state.history).toHaveLength(1);
     expect(g.state.totals).toEqual(totalsAfterRound);
     expect(g.state.starterId).toBeNull();
+    expect(g.state.starterSpin).toBeNull();
     expect(g.state.currentPlayerId).toBeNull();
     g.state.players.forEach(function (p) {
       expect(p.grid).toHaveLength(9);
@@ -1298,6 +1403,7 @@ describe('round progression and game over', () => {
     expect(g.state.roundNumber).toBe(1);
     expect(g.state.history).toHaveLength(0);
     expect(g.state.roundResult).toBeNull();
+    expect(g.state.starterSpin).toBeNull();
     expect(g.state.totals).toEqual({ p1: 0, p2: 0 });
     expect(g.state.players.map(function (p) { return p.name; })).toEqual(['Anna', 'Ben']);
     expect(g.state.players.map(function (p) { return p.seat; })).toEqual([0, 1]);
@@ -1322,6 +1428,10 @@ describe('disconnected player help', () => {
     expect(state.phase).toBe('reveal2');
     expect(autoRevealForOfflinePlayer(state, 'p1').ok).toBe(false); // already open
     ok(applyAction(state, { type: 'revealInitial', playerId: 'p2', cells: [3, 4] }, rng));
+    // The last reveal starts the wheel; the host timer (here finishStarterSpin) opens play.
+    expect(state.phase).toBe('spin');
+    expect(state.starterId).toBeTruthy();
+    ok(finishStarterSpin(state));
     expect(state.phase).toBe('playing');
   });
 

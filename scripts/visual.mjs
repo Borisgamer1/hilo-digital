@@ -96,6 +96,29 @@ async function buildRoom(browser, count, label) {
   await tv.waitForFunction(
     () => {
       const v = window.__HILO_TV__.getView();
+      return !!(v && v.phase === 'spin');
+    },
+    null,
+    { timeout: 15000 }
+  );
+  await tv.waitForSelector('#wheelOverlay:not([hidden]) .wheel-label', { timeout: 8000 });
+  await tv.waitForTimeout(900);
+  if (label === '2') await shot(phones[0], 'visual-phone-wheel-spin.png');
+  await shot(tv, 'visual-tv-wheel-spin-' + label + '.png');
+  await tv.waitForFunction(() => window.__HILO_TV__.getWheelState().landed, null, { timeout: 12000 });
+  if (label === '2') {
+    const winId = await tv.evaluate(() => window.__HILO_TV__.getWheelState().winnerId);
+    const winIdx = await tv.evaluate((id) => window.__HILO_TV__.getView().players.findIndex((p) => p.id === id), winId);
+    const winPhone = phones[winIdx >= 0 ? winIdx : 0];
+    await winPhone.waitForFunction(() => window.__HILO_PHONE__.getSpinState().landed, null, { timeout: 5000 });
+    await winPhone.waitForTimeout(420);
+    await shot(winPhone, 'visual-phone-wheel-result.png');
+  }
+  await tv.waitForTimeout(140);
+  await shot(tv, 'visual-tv-wheel-result-' + label + '.png');
+  await tv.waitForFunction(
+    () => {
+      const v = window.__HILO_TV__.getView();
       return !!(v && v.phase === 'playing');
     },
     null,
