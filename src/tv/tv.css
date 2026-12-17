@@ -733,6 +733,53 @@ body.is-lobby-phase .topbar .brand {
 .seat.is-tiny .seat-score {
   margin-left: 5px;
 }
+/* Mid-size seats (3-4 players): header sits in 40-42 px. */
+.seat.is-mid .seat-name {
+  font-size: 20px;
+}
+.seat.is-mid .seat-role {
+  margin-left: 6px;
+  padding: 1px 6px;
+  font-size: 10.5px;
+}
+.seat.is-mid .seat-host {
+  margin-right: 6px;
+  padding: 1px 6px;
+  font-size: 10.5px;
+}
+.seat.is-mid .seat-total {
+  font-size: 30px;
+}
+.seat.is-mid .seat-unit {
+  font-size: 10px;
+  margin-left: 3px;
+}
+/* Large seats (2 players): big header to match the 155 px cards. */
+.seat.is-large .seat-name {
+  font-size: 33px;
+}
+.seat.is-large .seat-role {
+  margin-left: 12px;
+  padding: 4px 12px;
+  border-radius: 8px;
+  font-size: 17px;
+}
+.seat.is-large .seat-host {
+  margin-right: 12px;
+  padding: 4px 11px;
+  border-radius: 8px;
+  font-size: 17px;
+}
+.seat.is-large .seat-total {
+  font-size: 54px;
+}
+.seat.is-large .seat-unit {
+  margin-left: 6px;
+  font-size: 16px;
+}
+.seat.is-large .seat-score {
+  margin-left: 16px;
+}
 .seat-grid {
   display: flex;
   flex-wrap: wrap;
@@ -810,31 +857,35 @@ body.is-lobby-phase .topbar .brand {
   animation: pileLand 0.6s cubic-bezier(0.2, 0.8, 0.2, 1) var(--pile-delay, 0ms);
 }
 
-/* Centre pool: draw pile, large held card and discard pile in the middle. */
+/* Centre pool: draw pile and discard pile sit close together; the held card
+   floats above the whole table (see .pool-center below). */
 .pool {
   position: absolute;
   left: 50%;
   top: 50%;
-  width: 680px;
-  height: 300px;
-  margin: -150px 0 0 -340px;
+  width: 348px;
+  height: 278px;
+  margin: -139px 0 0 -174px;
   display: flex;
-  align-items: center;
-  justify-content: space-between;
+  align-items: flex-start;
+  justify-content: center;
   z-index: 3;
 }
 .pile {
-  width: 152px;
+  width: 160px;
   display: flex;
   flex-direction: column;
   align-items: center;
+}
+.pile-draw {
+  margin-right: 28px;
 }
 .pile-stack {
   position: relative;
   width: 10em;
   height: 15.4em;
-  font-size: 15.2px;
-  margin-bottom: 6px;
+  font-size: 16px;
+  margin-bottom: 5px;
 }
 .pile-stack .card {
   position: absolute;
@@ -906,46 +957,57 @@ body.is-lobby-phase .topbar .brand {
   color: #f1d08f;
   font-variant-numeric: tabular-nums;
 }
+/* Floating layer above the pool: the held card hovers here over the table. */
 .pool-center {
-  width: 300px;
-  height: 288px;
-  border-radius: 24px;
-  background-color: rgba(5, 20, 15, 0.22);
-  box-shadow: inset 0 0 0 1px rgba(243, 236, 223, 0.05), inset 0 2px 18px rgba(0, 0, 0, 0.18);
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 560px;
+  height: 440px;
+  margin: -220px 0 0 -280px;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-}
-.pool-idle-label {
-  max-width: 292px;
-  padding: 0 10px;
-  font-size: 21px;
-  font-weight: 600;
-  letter-spacing: 0.01em;
-  color: rgba(243, 236, 223, 0.72);
-  text-align: center;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  pointer-events: none;
+  z-index: 6;
 }
 .pool-hold {
   display: flex;
   align-items: center;
   justify-content: center;
+  -webkit-perspective: 1100px;
+  perspective: 1100px;
+  animation: heldFloat 3.4s ease-in-out infinite;
 }
 .pool-hold .card {
-  font-size: 16.4px;
-  margin-bottom: 8px;
-  box-shadow: 0 18px 34px rgba(0, 0, 0, 0.42);
-  border-radius: 0.9em;
+  font-size: 19px;
+  border-radius: 0.86em;
+  box-shadow:
+    0 34px 52px rgba(0, 0, 0, 0.58),
+    0 12px 18px rgba(0, 0, 0, 0.46),
+    0 0 0 2px rgba(226, 178, 98, 0.72),
+    0 0 0 8px rgba(5, 20, 15, 0.36);
+  transform: rotateX(9deg) rotateY(-10deg) rotate(-4deg);
+  -webkit-transform: rotateX(9deg) rotateY(-10deg) rotate(-4deg);
 }
-.pool-center.is-pending .pool-hold .card {
-  box-shadow: 0 0 0 2px rgba(226, 178, 98, 0.55), 0 22px 40px rgba(0, 0, 0, 0.46);
+.pool-hold.is-from-discard .card {
+  transform: rotateX(9deg) rotateY(10deg) rotate(4deg);
+  -webkit-transform: rotateX(9deg) rotateY(10deg) rotate(4deg);
+}
+.pool-hilo-card {
+  min-width: 300px;
+  padding: 26px 48px 28px;
+  border-radius: 24px;
+  border: 1px solid rgba(226, 178, 98, 0.42);
+  background-color: rgba(6, 24, 18, 0.86);
+  box-shadow: 0 24px 48px rgba(0, 0, 0, 0.46), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  text-align: center;
+  animation: poolHiloIn 0.36s cubic-bezier(0.2, 0.8, 0.2, 1) both;
 }
 .pool-center-text {
-  max-width: 296px;
-  font-size: 18px;
+  max-width: 320px;
+  font-size: 20px;
   font-weight: 500;
   line-height: 1.25;
   color: #f2d89f;
@@ -959,24 +1021,14 @@ body.is-lobby-phase .topbar .brand {
   font-weight: 600;
 }
 .pool-hilo-badge {
-  margin-bottom: 12px;
+  margin-bottom: 8px;
   font-family: "Fraunces", Georgia, serif;
   font-weight: 600;
-  font-size: 64px;
+  font-size: 76px;
   line-height: 1;
   letter-spacing: 0;
   color: #f4d28f;
   text-shadow: 0 4px 0 rgba(0, 0, 0, 0.28);
-}
-.pool-center.is-hilo-choice {
-  border-radius: 20px;
-  background-color: rgba(5, 20, 15, 0.34);
-  box-shadow: inset 0 0 0 2px rgba(226, 178, 98, 0.36);
-}
-.pool-center.is-hilo-choice .pool-center-text {
-  white-space: normal;
-  font-size: 17px;
-  max-width: 260px;
 }
 
 /* Card motion layer */
@@ -1037,6 +1089,87 @@ body.is-lobby-phase .topbar .brand {
   font-size: 19px;
   letter-spacing: 0.08em;
   font-weight: 600;
+}
+
+/* Turn indicator: "who is up" sits at the bottom centre of the status bar. */
+.turn-ind {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  height: 36px;
+  max-width: 980px;
+  padding: 0 20px 0 14px;
+  margin-top: -18px;
+  border-radius: 999px;
+  border: 1px solid rgba(226, 178, 98, 0.4);
+  background-color: rgba(6, 23, 17, 0.82);
+  box-shadow: 0 8px 18px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  display: flex;
+  align-items: center;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 2;
+  transform: translateX(-50%);
+  -webkit-transform: translateX(-50%);
+}
+.turn-ind.is-empty {
+  display: none;
+}
+.turn-ind.is-switch {
+  animation: turnSwitch 0.42s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.turn-ind.is-pending {
+  border-color: rgba(226, 178, 98, 0.72);
+  background-color: rgba(30, 26, 12, 0.86);
+}
+.turn-ind.is-hilo {
+  border-color: #e2b257;
+  background-color: #2a2310;
+}
+.turn-dot {
+  position: relative;
+  width: 10px;
+  height: 10px;
+  margin-right: 11px;
+  border-radius: 50%;
+  background-color: #e2b257;
+  flex: none;
+}
+.turn-dot::after {
+  content: "";
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  bottom: -5px;
+  left: -5px;
+  border-radius: 50%;
+  border: 2px solid rgba(226, 178, 98, 0.65);
+  animation: turnPulse 1.9s ease-out infinite;
+}
+.turn-label {
+  margin-right: 9px;
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  line-height: 1;
+  color: rgba(243, 236, 223, 0.62);
+}
+.turn-name {
+  font-family: "Fraunces", Georgia, serif;
+  font-weight: 600;
+  font-size: 22px;
+  line-height: 1;
+  color: #f8e4b4;
+}
+.turn-act {
+  margin-left: 9px;
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 1;
+  color: rgba(243, 236, 223, 0.74);
+}
+.turn-ind.is-hilo .turn-name {
+  color: #f4d28f;
 }
 
 /* Transient banner */
@@ -1160,6 +1293,28 @@ body.is-lobby-phase .topbar .brand {
   justify-content: space-between;
   margin-bottom: 16px;
 }
+.result-head-right {
+  padding-top: 6px;
+}
+.result-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 36px;
+  padding: 0 14px 0 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(226, 178, 98, 0.34);
+  background-color: rgba(226, 178, 98, 0.08);
+  color: #f1d08f;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+.result-pill .icon {
+  width: 16px;
+  height: 16px;
+  margin-right: 7px;
+  color: #e2b257;
+}
 .result-kicker {
   margin-bottom: 4px;
   font-size: 15px;
@@ -1276,61 +1431,111 @@ body.is-lobby-phase .topbar .brand {
   justify-content: flex-end;
 }
 
-/* Game over layout */
+/* Game over layout: clear ranked leaderboard on the left, history on the right. */
 .gameover-cols {
   display: flex;
   align-items: flex-start;
   margin-top: 8px;
 }
 .standings {
-  width: 400px;
+  width: 470px;
   flex: none;
 }
-.standing-row {
-  height: 60px;
+.standings-title {
   display: flex;
   align-items: center;
-  padding: 0 12px;
-  border-bottom: 1px solid rgba(243, 236, 223, 0.08);
+  margin: 0 0 10px;
+  padding: 0 4px;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: rgba(243, 236, 223, 0.62);
+}
+.standings-title .icon {
+  width: 17px;
+  height: 17px;
+  margin-right: 7px;
+  color: #e2b257;
+}
+.standing-row {
+  height: 68px;
+  display: flex;
+  align-items: center;
+  padding: 0 14px 0 10px;
+  margin-bottom: 8px;
+  border-radius: 12px;
+  border: 1px solid rgba(243, 236, 223, 0.07);
+  background-color: rgba(5, 20, 15, 0.24);
 }
 .standing-row.is-winner {
-  background-color: rgba(226, 178, 98, 0.08);
-  border-radius: 10px;
-  border-bottom-color: transparent;
-  margin-bottom: 2px;
+  background-color: rgba(226, 178, 98, 0.13);
+  border-color: rgba(226, 178, 98, 0.44);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.22);
 }
 .standing-rank {
-  width: 32px;
+  width: 44px;
+  height: 44px;
+  margin-right: 14px;
+  border-radius: 50%;
+  border: 1px solid rgba(243, 236, 223, 0.16);
+  background-color: rgba(243, 236, 223, 0.04);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+.standing-rank b {
   font-family: "Fraunces", Georgia, serif;
   font-weight: 600;
-  font-size: 21px;
-  color: rgba(243, 236, 223, 0.55);
-  flex: none;
+  font-size: 24px;
+  line-height: 1;
+  color: rgba(243, 236, 223, 0.78);
+}
+.standing-row.is-winner .standing-rank {
+  background-color: #e2b257;
+  border-color: #f4d28f;
+}
+.standing-row.is-winner .standing-rank b {
+  color: #1c1407;
 }
 .standing-name {
   flex: 1;
   min-width: 0;
   display: flex;
   align-items: center;
-  font-size: 22px;
-  font-weight: 500;
+  font-size: 25px;
+  font-weight: 600;
   color: #fbf5e8;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.standing-name .icon {
-  width: 20px;
-  height: 20px;
-  margin-left: 8px;
-  color: #e2b257;
+.win-tag {
+  display: inline-flex;
+  align-items: center;
   flex: none;
+  margin-left: 12px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(226, 178, 98, 0.5);
+  background-color: rgba(226, 178, 98, 0.16);
+  color: #f1d08f;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1;
+}
+.win-tag .icon {
+  width: 16px;
+  height: 16px;
+  margin-right: 5px;
+  color: #e2b257;
 }
 .standing-pts {
   margin-left: 12px;
   font-family: "Fraunces", Georgia, serif;
   font-weight: 600;
-  font-size: 30px;
+  font-size: 36px;
   line-height: 1;
   color: #fbf5e8;
   font-variant-numeric: tabular-nums;
@@ -1338,6 +1543,9 @@ body.is-lobby-phase .topbar .brand {
 }
 .standing-row.is-winner .standing-pts {
   color: #f4d28f;
+}
+.standing-pts.is-pop {
+  animation: pointPop 0.42s cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 .standing-unit {
   margin-left: 4px;
@@ -1354,7 +1562,7 @@ body.is-lobby-phase .topbar .brand {
   margin: 0 0 8px;
   padding: 0 12px;
   font-size: 17px;
-  font-weight: 500;
+  font-weight: 600;
   color: rgba(243, 236, 223, 0.6);
 }
 .history-scroll {
@@ -1536,12 +1744,12 @@ body.is-lobby-phase .topbar .brand {
   color: #f2d89f;
 }
 
-/* Round result: animated score rows */
+/* Round result: ranked, animated score rows */
 .score-row {
   display: flex;
   align-items: center;
   margin-top: 10px;
-  padding: 12px 18px;
+  padding: 12px 18px 12px 14px;
   border-radius: 16px;
   background-color: rgba(5, 20, 15, 0.44);
   border: 1px solid rgba(243, 236, 223, 0.08);
@@ -1550,8 +1758,33 @@ body.is-lobby-phase .topbar .brand {
   background-color: rgba(226, 178, 98, 0.1);
   border-color: rgba(226, 178, 98, 0.34);
 }
+.score-row.is-best {
+  border-color: rgba(226, 178, 98, 0.5);
+  background-color: rgba(226, 178, 98, 0.07);
+}
+.rank-badge {
+  width: 44px;
+  height: 44px;
+  margin-right: 14px;
+  border-radius: 50%;
+  border: 1px solid rgba(226, 178, 98, 0.42);
+  background-color: rgba(226, 178, 98, 0.08);
+  color: #f1d08f;
+  font-family: "Fraunces", Georgia, serif;
+  font-weight: 600;
+  font-size: 24px;
+  line-height: 42px;
+  text-align: center;
+  flex: none;
+}
+.score-row.is-best .rank-badge {
+  background-color: #e2b257;
+  border-color: #f4d28f;
+  color: #1c1407;
+  box-shadow: 0 4px 10px rgba(0, 0, 0, 0.26);
+}
 .score-who {
-  width: 320px;
+  width: 300px;
   flex: none;
   padding-right: 12px;
 }
@@ -1691,8 +1924,27 @@ body.is-lobby-phase .topbar .brand {
 .score-total.is-bumped {
   animation: totalBump 0.42s cubic-bezier(0.2, 0.8, 0.2, 1);
 }
+.result-modal.is-anim .result-kicker {
+  animation: kickerIn 0.4s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+.result-modal.is-anim .result-title {
+  animation: titleDrop 0.5s cubic-bezier(0.2, 0.8, 0.2, 1) 0.06s both;
+}
+.result-modal.is-anim .result-head-right {
+  animation: fadeSlideIn 0.45s cubic-bezier(0.2, 0.8, 0.2, 1) 0.22s both;
+}
 .result-modal.is-anim .score-row {
-  animation: scoreRowIn 0.42s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  animation: scoreRowIn 0.5s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+.result-modal.is-anim .rank-badge {
+  animation: rankIn 0.5s cubic-bezier(0.2, 0.9, 0.2, 1) both;
+}
+.result-modal.is-anim .history-panel {
+  opacity: 0;
+}
+.result-modal.is-anim .history-panel.is-in {
+  opacity: 1;
+  animation: historyIn 0.45s cubic-bezier(0.2, 0.8, 0.2, 1) both;
 }
 .result-modal.is-anim .score-chip {
   opacity: 0;
@@ -1722,7 +1974,10 @@ body.is-lobby-phase .topbar .brand {
 }
 .result-modal.is-anim .go-row.is-in {
   opacity: 1;
-  animation: rowIn 0.4s cubic-bezier(0.2, 0.8, 0.2, 1);
+  animation: rowIn 0.48s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+.result-modal.is-anim .go-row.is-champion {
+  animation: championPulse 0.6s cubic-bezier(0.2, 0.9, 0.2, 1) both;
 }
 
 /* Keyframes (transform and opacity only) */
@@ -1786,8 +2041,54 @@ body.is-lobby-phase .topbar .brand {
   100% { opacity: 1; transform: scale(1); -webkit-transform: scale(1); }
 }
 @keyframes scoreRowIn {
-  from { opacity: 0; transform: translateX(-28px); -webkit-transform: translateX(-28px); }
+  0% { opacity: 0; transform: translateX(-56px) translateY(10px) scale(0.96) rotate(-0.6deg); -webkit-transform: translateX(-56px) translateY(10px) scale(0.96) rotate(-0.6deg); }
+  60% { opacity: 1; }
+  100% { opacity: 1; transform: translateX(0) translateY(0) scale(1) rotate(0deg); -webkit-transform: translateX(0) translateY(0) scale(1) rotate(0deg); }
+}
+@keyframes rankIn {
+  0% { opacity: 0; transform: scale(0.4) rotate(-18deg); -webkit-transform: scale(0.4) rotate(-18deg); }
+  62% { opacity: 1; transform: scale(1.14) rotate(3deg); -webkit-transform: scale(1.14) rotate(3deg); }
+  100% { opacity: 1; transform: scale(1) rotate(0deg); -webkit-transform: scale(1) rotate(0deg); }
+}
+@keyframes kickerIn {
+  from { opacity: 0; transform: translateY(-8px); -webkit-transform: translateY(-8px); }
+  to { opacity: 1; transform: translateY(0); -webkit-transform: translateY(0); }
+}
+@keyframes titleDrop {
+  0% { opacity: 0; transform: translateY(-16px) scale(0.96); -webkit-transform: translateY(-16px) scale(0.96); }
+  100% { opacity: 1; transform: translateY(0) scale(1); -webkit-transform: translateY(0) scale(1); }
+}
+@keyframes fadeSlideIn {
+  from { opacity: 0; transform: translateX(14px); -webkit-transform: translateX(14px); }
   to { opacity: 1; transform: translateX(0); -webkit-transform: translateX(0); }
+}
+@keyframes historyIn {
+  from { opacity: 0; transform: translateY(14px); -webkit-transform: translateY(14px); }
+  to { opacity: 1; transform: translateY(0); -webkit-transform: translateY(0); }
+}
+@keyframes championPulse {
+  0% { opacity: 1; transform: scale(1); -webkit-transform: scale(1); }
+  42% { opacity: 1; transform: scale(1.035); -webkit-transform: scale(1.035); }
+  100% { opacity: 1; transform: scale(1); -webkit-transform: scale(1); }
+}
+@keyframes heldFloat {
+  0% { transform: translateY(0); -webkit-transform: translateY(0); }
+  50% { transform: translateY(-14px); -webkit-transform: translateY(-14px); }
+  100% { transform: translateY(0); -webkit-transform: translateY(0); }
+}
+@keyframes poolHiloIn {
+  from { opacity: 0; transform: scale(0.86) translateY(10px); -webkit-transform: scale(0.86) translateY(10px); }
+  to { opacity: 1; transform: scale(1) translateY(0); -webkit-transform: scale(1) translateY(0); }
+}
+@keyframes turnSwitch {
+  0% { opacity: 0; transform: translateX(-50%) translateY(8px) scale(0.94); -webkit-transform: translateX(-50%) translateY(8px) scale(0.94); }
+  60% { opacity: 1; transform: translateX(-50%) translateY(-1px) scale(1.01); -webkit-transform: translateX(-50%) translateY(-1px) scale(1.01); }
+  100% { opacity: 1; transform: translateX(-50%) translateY(0) scale(1); -webkit-transform: translateX(-50%) translateY(0) scale(1); }
+}
+@keyframes turnPulse {
+  0% { opacity: 0.9; transform: scale(0.55); -webkit-transform: scale(0.55); }
+  70% { opacity: 0; transform: scale(1.45); -webkit-transform: scale(1.45); }
+  100% { opacity: 0; transform: scale(1.45); -webkit-transform: scale(1.45); }
 }
 @keyframes chipIn {
   0% { opacity: 0; transform: translateY(12px) scale(0.72); -webkit-transform: translateY(12px) scale(0.72); }
@@ -1805,8 +2106,9 @@ body.is-lobby-phase .topbar .brand {
   100% { transform: scale(1); -webkit-transform: scale(1); }
 }
 @keyframes rowIn {
-  from { opacity: 0; transform: translateY(10px); -webkit-transform: translateY(10px); }
-  to { opacity: 1; transform: translateY(0); -webkit-transform: translateY(0); }
+  0% { opacity: 0; transform: translateX(-52px) scale(0.95); -webkit-transform: translateX(-52px) scale(0.95); }
+  62% { opacity: 1; transform: translateX(6px) scale(1.01); -webkit-transform: translateX(6px) scale(1.01); }
+  100% { opacity: 1; transform: translateX(0) scale(1); -webkit-transform: translateX(0) scale(1); }
 }
 @media (prefers-reduced-motion: reduce) {
   .card-inner,
@@ -1824,10 +2126,21 @@ body.is-lobby-phase .topbar .brand {
   .status-url {
     transition: none;
   }
+  .result-modal.is-anim .result-kicker,
+  .result-modal.is-anim .result-title,
+  .result-modal.is-anim .result-head-right,
   .result-modal.is-anim .score-row,
+  .result-modal.is-anim .rank-badge,
   .result-modal.is-anim .score-chip.is-in,
   .result-modal.is-anim .score-mult.is-on,
   .result-modal.is-anim .go-row.is-in,
+  .result-modal.is-anim .go-row.is-champion,
+  .result-modal.is-anim .history-panel.is-in,
+  .standing-pts.is-pop,
+  .pool-hold,
+  .pool-hilo-card,
+  .turn-ind.is-switch,
+  .turn-dot::after,
   .score-points.is-pop,
   .score-total.is-bumped,
   .last-round.is-on .lr-inner,

@@ -138,9 +138,13 @@ let drawMode: 'swap' | 'discardReveal' = 'swap';
 let sheetMode: SheetMode = 'hidden';
 let sheetKeySeen = '';
 
-let joinErrorText = '';
-let toastTimer: number | null = null;
-let lastReconnectSig = '';
+  let joinErrorText = '';
+  let toastTimer: number | null = null;
+  let lastReconnectSig = '';
+  let lastSelfTotalShown: number | null = null;
+  let lastDockKind = '';
+  let sheetAnimTimers: number[] = [];
+  let sheetShownKey = '';
 
 let cellRefs: CellRef[] = [];
 let hiloCompacting = false;
@@ -218,14 +222,40 @@ function updateUrlRoom(room: string): void {
   }
 }
 
-function showToast(message: string, ms?: number): void {
-  toastEl.textContent = message;
+type NoticeKind = 'info' | 'turn' | 'lastRound' | 'hilo' | 'win';
+
+/**
+ * Phone-style notification at the top of the screen. "Du bist dran" and
+ * "Letzte Runde" use the large variant with an icon tile, a title, a line of
+ * text and a shrinking timer bar.
+ */
+function notify(kind: NoticeKind, title: string, text?: string, ms?: number): void {
+  let icon = 'bell';
+  if (kind === 'hilo') icon = 'spark';
+  else if (kind === 'win') icon = 'crown';
+  else if (kind === 'info') icon = 'info';
+  const big = kind === 'turn' || kind === 'lastRound' || kind === 'win';
+  const dur = ms || (big ? 3200 : 2200);
+  toastEl.className = 'toast ' + (big ? 'is-big' : 'is-compact');
+  toastEl.setAttribute('data-kind', kind);
+  toastEl.innerHTML =
+    '<span class="notice-icon">' + iconSvg(icon) + '</span>' +
+    '<span class="notice-body">' +
+    '<span class="notice-title">' + esc(title) + '</span>' +
+    (text ? '<span class="notice-text">' + esc(text) + '</span>' : '') +
+    '</span>' +
+    '<i class="notice-timer" style="animation-duration:' + String(dur) + 'ms"></i>';
+  void toastEl.offsetWidth;
   toastEl.classList.add('is-visible');
   if (toastTimer) window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(function () {
     toastTimer = null;
     toastEl.classList.remove('is-visible');
-  }, ms || 2200);
+  }, dur);
+}
+
+function showToast(message: string, ms?: number): void {
+  notify('info', message, undefined, ms || 2200);
 }
 
 // ---------------------------------------------------------------------------
@@ -1543,10 +1573,7 @@ function handlePhoneEvents(prev: GameView | null, next: GameView, events: GameEv
         vibrate(10);
       }
     } else if (ev.type === 'playStart') {
-      if (isSelf) {
-        playSfx('turn');
-        vibrate(18);
-      }
+      // "Du bist dran" is announced by the turn-change check below.
     } else if (ev.type === 'draw') {
       if (isSelf) {
         playSfx('draw');
@@ -1581,20 +1608,30 @@ function handlePhoneEvents(prev: GameView | null, next: GameView, events: GameEv
       if (announced[pid]) continue;
       announced[pid] = true;
       if (isSelf) {
-        showToast('HiLo – Karten zusammengeschoben', 1900);
+        notify('hilo', 'HiLo', 'Karten zusammengeschoben', 2200);
         playSfx('hilo');
         vibrate([18, 36, 18]);
       } else {
-        showToast((name || 'Ein Spieler') + ' hat HiLo', 1700);
+        notify('hilo', 'HiLo', (name || 'Ein Spieler') + ' räumt ab', 2000);
         playSfx('hilo');
         vibrate(10);
       }
     } else if (ev.type === 'lastRound') {
-      showToast('Letzte Runde', 2800);
+      notify('lastRound', 'Letzte Runde', isSelf ? 'Du hast die letzte Karte aufgedeckt' : (name || 'Ein Spieler') + ' hat die letzte Karte aufgedeckt', 3600);
       playSfx('lastRound');
-      vibrate([26, 50, 26]);
+      vibrate([30, 60, 30]);
     }
   }
+
+  // Turn change: a real phone-style notification when it is my move.
+  const myTurnNow = next.phase === 'playing' && next.currentPlayerId === selfNow;
+  const myTurnBefore = !!prev && prev.phase === 'playing' && prev.currentPlayerId === selfNow;
+  if (myTurnNow && !myTurnBefore) {
+    notify('turn', 'Du bist dran', 'Karte ziehen oder Ablage nehmen', 3400);
+    playSfx('turn');
+    vibrate([22, 45, 22]);
+  }
+
   if (next.phase === 'roundEnd' && prevPhase !== 'roundEnd') {
     playSfx('roundEnd');
     vibrate([20, 40, 20]);
@@ -1603,7 +1640,9 @@ function handlePhoneEvents(prev: GameView | null, next: GameView, events: GameEv
     const selfWon = winners.indexOf(selfNow) >= 0;
     playSfx(selfWon ? 'win' : 'roundEnd');
     vibrate(selfWon ? [40, 70, 40, 70, 60] : [20, 40, 20]);
-    if (selfWon) showToast(winners.length > 1 ? 'Gleichstand – ihr gewinnt' : 'Du gewinnst', 2600);
+    if (selfWon) {
+      notify('win', winners.length > 1 ? 'Gleichstand' : 'Du gewinnst', winners.length > 1 ? 'Ihr teilt euch den Sieg' : 'Niedrigster Gesamtstand', 3600);
+    }
   }
 }
 
@@ -1798,6 +1837,8 @@ function renderSelf(): void {
     selfBar.innerHTML = '';
     return;
   }
+  const totalChanged = lastSelfTotalShown !== null && lastSelfTotalShown !== self.total;
+  lastSelfTotalShown = self.total;
   selfBar.className = 'self-bar' + (self.isCurrent ? ' is-turn' : '');
   selfBar.innerHTML =
     '<div class="self-info">' +
@@ -1805,6 +1846,14 @@ function renderSelf(): void {
     '<div class="self-sub">' + esc(selfSubtitle(self)) + '</div>' +
     '</div>' +
     '<div class="self-total"><span class="self-total-num">' + fmtNum(self.total) + '</span><span class="self-total-unit">Punkte</span></div>';
+  if (totalChanged && motionOkPhone()) {
+    const totalEl = selfBar.querySelector('.self-total-num') as HTMLElement | null;
+    if (totalEl) {
+      totalEl.classList.remove('is-bumped');
+      void totalEl.offsetWidth;
+      totalEl.classList.add('is-bumped');
+    }
+  }
 }
 
 function renderOpps(): void {
@@ -2002,6 +2051,14 @@ function setDock(kind: string, html: string): void {
   dock.setAttribute('data-kind', kind);
   gameScreen.setAttribute('data-dock-kind', kind);
   dock.innerHTML = html;
+  if (kind !== lastDockKind) {
+    lastDockKind = kind;
+    if (motionOkPhone()) {
+      dock.classList.remove('is-switch');
+      void dock.offsetWidth;
+      dock.classList.add('is-switch');
+    }
+  }
 }
 
 function renderDock(): void {
@@ -2204,11 +2261,27 @@ function buildRoundSheet(): string {
   if (!view) return '';
   const rr = view.roundResult;
   if (!rr) return '';
-  let rows = '';
+  // Lower round points are better: rank the rows from best to worst.
+  interface RowItem {
+    p: PlayerView;
+    res: any;
+    pts: number;
+  }
+  const items: RowItem[] = [];
   let i = 0;
   for (i = 0; i < view.players.length; i++) {
     const p = view.players[i];
     const res = findRoundPlayer(rr, p.id);
+    items.push({ p: p, res: res, pts: res ? res.points : 0 });
+  }
+  items.sort(function (a, b) {
+    if (a.pts !== b.pts) return a.pts - b.pts;
+    return a.p.seat - b.p.seat;
+  });
+  let rows = '';
+  for (i = 0; i < items.length; i++) {
+    const p = items[i].p;
+    const res = items[i].res;
     const raw = res ? res.raw : 0;
     const pts = res ? res.points : 0;
     const doubled = !!(res && res.doubled);
@@ -2218,8 +2291,9 @@ function buildRoundSheet(): string {
     if (isEnder) tags += '<span class="res-tag">Rundenende</span>';
     if (doubled) tags += '<span class="res-tag is-double">×2</span>';
     rows +=
-      '<div class="res-row' + (isEnder ? ' is-ender' : '') + '" data-player-id="' + esc(p.id) + '">' +
-      '<div><div class="res-name"><span class="res-player">' + esc(p.name) + '</span>' + tags + '</div><div class="res-detail">Karten ' + formatSigned(raw) + '</div></div>' +
+      '<div class="res-row res-rank' + (isEnder ? ' is-ender' : '') + (i === 0 ? ' is-best' : '') + '" data-player-id="' + esc(p.id) + '" data-points="' + String(pts) + '" data-rank="' + String(i + 1) + '" style="animation-delay:' + String(110 + i * 110) + 'ms">' +
+      '<span class="rank-badge" aria-hidden="true">' + String(i + 1) + '</span>' +
+      '<div class="res-main"><div class="res-name"><span class="res-player">' + esc(p.name) + '</span>' + tags + '</div><div class="res-detail">Karten ' + formatSigned(raw) + '</div></div>' +
       '<div class="res-points' + (doubled ? ' is-doubled' : '') + '">' + formatSigned(pts) + '</div>' +
       '<div class="res-total"><b>' + fmtNum(p.total) + '</b></div>' +
       '</div>';
@@ -2229,7 +2303,7 @@ function buildRoundSheet(): string {
     '<div class="sheet" role="dialog" aria-modal="true" aria-label="Rundenwertung">' +
     sheetHead('Runde ' + String(rr.roundNumber), 'Wertung') +
     '<div class="res-table">' +
-    '<div class="res-head-row"><span>Spieler</span><span>Runde</span><span>Gesamt</span></div>' +
+    '<div class="res-head-row"><span></span><span>Spieler</span><span>Runde</span><span>Gesamt</span></div>' +
     rows +
     '</div>' +
     sheetActions('nextRound', 'Nächste Runde') +
@@ -2257,13 +2331,15 @@ function buildGameOverSheet(): string {
     return a.seat - b.seat;
   });
   let standings = '';
+  let rank = 1;
   for (i = 0; i < sorted.length; i++) {
     const p = sorted[i];
+    if (i > 0 && p.total !== sorted[i - 1].total) rank = i + 1;
     const isWinner = winners.indexOf(p.id) >= 0;
     standings +=
-      '<div class="standing-row' + (isWinner ? ' is-winner' : '') + '" data-player-id="' + esc(p.id) + '">' +
-      '<span class="standing-rank">' + String(i + 1) + '.</span>' +
-      '<span class="standing-name">' + (isWinner ? iconSvg('crown') : '') + '<span class="res-player">' + esc(p.name) + '</span>' + (p.id === view.selfId ? '<span class="res-tag is-me">Du</span>' : '') + '</span>' +
+      '<div class="standing-row' + (isWinner ? ' is-winner' : '') + '" data-player-id="' + esc(p.id) + '" data-total="' + String(p.total) + '" style="animation-delay:' + String(90 + i * 110) + 'ms">' +
+      '<span class="standing-rank"><b>' + String(rank) + '</b></span>' +
+      '<span class="standing-name">' + (isWinner ? '<span class="win-tag">' + iconSvg('crown') + '<span>Sieger</span></span>' : '') + '<span class="res-player">' + esc(p.name) + '</span>' + (p.id === view.selfId ? '<span class="res-tag is-me">Du</span>' : '') + '</span>' +
       '<span class="standing-pts">' + fmtNum(p.total) + '</span><span class="standing-unit">Pkt.</span>' +
       '</div>';
   }
@@ -2289,7 +2365,7 @@ function buildGameOverSheet(): string {
     let totalCells = '<td>Gesamt</td>';
     for (i = 0; i < view.players.length; i++) totalCells += '<td class="is-total">' + fmtNum(view.players[i].total) + '</td>';
     historyHtml =
-      '<div class="history-block"><p class="history-title">Rundenverlauf</p><div class="history-scroll"><table class="history-table">' +
+      '<div class="history-block" style="animation-delay:' + String(160 + sorted.length * 110) + 'ms"><p class="history-title">Rundenverlauf</p><div class="history-scroll"><table class="history-table">' +
       '<thead><tr>' + headCells + '</tr></thead><tbody>' + body + '<tr>' + totalCells + '</tr></tbody></table></div></div>';
   }
 
@@ -2303,17 +2379,104 @@ function buildGameOverSheet(): string {
   );
 }
 
+function clearSheetAnim(): void {
+  let i = 0;
+  for (i = 0; i < sheetAnimTimers.length; i++) {
+    window.clearTimeout(sheetAnimTimers[i]);
+    window.clearInterval(sheetAnimTimers[i]);
+  }
+  sheetAnimTimers = [];
+}
+
+function scheduleSheet(ms: number, fn: () => void): void {
+  const id = window.setTimeout(function () {
+    const idx = sheetAnimTimers.indexOf(id);
+    if (idx >= 0) sheetAnimTimers.splice(idx, 1);
+    fn();
+  }, ms);
+  sheetAnimTimers.push(id);
+}
+
+function countPhoneNumber(el: HTMLElement, to: number, ms: number, signed: boolean): void {
+  const start = Date.now();
+  el.textContent = signed ? formatSigned(0) : fmtNum(0);
+  const id = window.setInterval(function () {
+    const p = Math.min(1, (Date.now() - start) / Math.max(1, ms));
+    const val = Math.round(to * p);
+    el.textContent = signed ? formatSigned(val) : fmtNum(val);
+    if (p >= 1) {
+      window.clearInterval(id);
+      const idx = sheetAnimTimers.indexOf(id);
+      if (idx >= 0) sheetAnimTimers.splice(idx, 1);
+      el.textContent = signed ? formatSigned(to) : fmtNum(to);
+    }
+  }, 34);
+  sheetAnimTimers.push(id);
+}
+
+/** Rows cascade in, round points count up, leaderboard totals tick up. */
+function animatePhoneSheet(): void {
+  if (!motionOkPhone()) return;
+  const rows = resultSheet.querySelectorAll('.res-row');
+  let i = 0;
+  for (i = 0; i < rows.length; i++) {
+    (function (row: HTMLElement, idx: number) {
+      const rowDelay = 150 + idx * 110;
+      const ptsEl = row.querySelector('.res-points') as HTMLElement | null;
+      const target = parseInt(row.getAttribute('data-points') || '0', 10);
+      scheduleSheet(rowDelay, function () {
+        playSfx('rank');
+        if (ptsEl) countPhoneNumber(ptsEl, target, 340, true);
+      });
+      scheduleSheet(rowDelay + 250, function () {
+        playSfx('tick');
+      });
+    })(rows[i] as HTMLElement, i);
+  }
+  const standings = resultSheet.querySelectorAll('.standing-row');
+  let g = 0;
+  for (g = 0; g < standings.length; g++) {
+    (function (row: HTMLElement, idx: number) {
+      const rowDelay = 150 + idx * 110;
+      const ptsEl = row.querySelector('.standing-pts') as HTMLElement | null;
+      const target = parseInt(row.getAttribute('data-total') || '0', 10);
+      const winner = row.classList.contains('is-winner');
+      scheduleSheet(rowDelay, function () {
+        playSfx('rank');
+        if (ptsEl) countPhoneNumber(ptsEl, target, 460, false);
+      });
+      scheduleSheet(rowDelay + 560, function () {
+        playSfx(winner ? 'double' : 'tick');
+        if (ptsEl) {
+          ptsEl.classList.remove('is-pop');
+          void ptsEl.offsetWidth;
+          ptsEl.classList.add('is-pop');
+        }
+      });
+    })(standings[g] as HTMLElement, g);
+  }
+}
+
 function renderSheet(): void {
   if (!view || !joined || sheetMode === 'hidden') {
+    clearSheetAnim();
+    sheetShownKey = '';
     showEl(resultSheet, false);
     resultSheet.removeAttribute('data-mode');
     document.body.classList.remove('has-sheet');
     return;
   }
-  resultSheet.innerHTML = sheetMode === 'gameover' ? buildGameOverSheet() : buildRoundSheet();
-  resultSheet.setAttribute('data-mode', sheetMode);
+  const key = sheetMode + ':' + String(view.roundNumber);
   showEl(resultSheet, true);
+  resultSheet.setAttribute('data-mode', sheetMode);
   document.body.classList.add('has-sheet');
+  if (key === sheetShownKey) return;
+  sheetShownKey = key;
+  clearSheetAnim();
+  resultSheet.innerHTML = sheetMode === 'gameover' ? buildGameOverSheet() : buildRoundSheet();
+  const sheetEl = resultSheet.querySelector('.sheet') as HTMLElement | null;
+  if (sheetEl && motionOkPhone()) sheetEl.classList.add('is-anim');
+  scheduleSheet(40, animatePhoneSheet);
 }
 
 function closeSheet(): void {
@@ -2394,6 +2557,8 @@ function renderAll(): void {
     sheetKeySeen = '';
     sheetMode = 'hidden';
     skipSheetDelayOnce = false;
+    const selfLobby = selfPlayer(view);
+    lastSelfTotalShown = selfLobby ? selfLobby.total : null;
     renderSheet();
     renderConn();
     renderReconnect();
@@ -2713,6 +2878,8 @@ function init(): void {
     isSfxSupported: function () { return sfx.isSupported(); },
     getToastText: function () { return toastEl.textContent || ''; },
     isToastVisible: function () { return toastEl.classList.contains('is-visible'); },
+    getToastKind: function () { return toastEl.getAttribute('data-kind') || ''; },
+    getSfxStats: function () { return sfx.getStats(); },
   };
 }
 

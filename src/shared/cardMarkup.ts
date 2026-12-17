@@ -376,6 +376,8 @@ const ICON_PATHS: { [key: string]: string } = {
   offline: '<path d="M3 3l18 18M8.5 15.5a5 5 0 0 1 7 0M5.2 12.2a10 10 0 0 1 3.2-2.1M18.8 12.2a10 10 0 0 0-3.2-2.1M2 8.8a14.5 14.5 0 0 1 4-2.5M22 8.8a14.5 14.5 0 0 0-9.7-3.3"/><circle cx="12" cy="19" r="0.8" fill="currentColor"/>',
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.6v.2"/>',
   card: '<rect x="6" y="3.5" width="12" height="17" rx="2"/><path d="M12 8v8M8.5 12h7"/>',
+  bell: '<path d="M6 9.5a6 6 0 0 1 12 0c0 4 1.6 5.6 2.2 6.2H3.8C4.4 15.1 6 13.5 6 9.5z"/><path d="M10 19a2.2 2.2 0 0 0 4 0"/>',
+  spark: '<path d="M12 3v4M12 17v4M3 12h4M17 12h4M6.3 6.3l2.5 2.5M15.2 15.2l2.5 2.5M17.7 6.3l-2.5 2.5M8.8 15.2l-2.5 2.5"/>',
 };
 
 export function iconSvg(name: string, className?: string): string {
@@ -419,9 +421,9 @@ function logoDebossShapes(color: string, arrowColor: string): string {
 export function feltLogoHtml(): string {
   return (
     '<svg class="felt-logo-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 336 108" preserveAspectRatio="xMidYMid meet" aria-hidden="true" focusable="false">' +
-    '<g transform="translate(1.6 2.1)" opacity="0.4">' + logoDebossShapes('#4d8d75', '#5b9a82') + '</g>' +
-    '<g transform="translate(-1.4 -1.7)" opacity="0.5">' + logoDebossShapes('#02140e', '#031811') + '</g>' +
-    '<g opacity="0.62">' + logoDebossShapes('#0b3024', '#1c5140') + '</g>' +
+    '<g transform="translate(1.6 2.1)" opacity="0.17">' + logoDebossShapes('#4d8d75', '#5b9a82') + '</g>' +
+    '<g transform="translate(-1.4 -1.7)" opacity="0.22">' + logoDebossShapes('#02140e', '#031811') + '</g>' +
+    '<g opacity="0.24">' + logoDebossShapes('#0b3024', '#1c5140') + '</g>' +
     '</svg>'
   );
 }

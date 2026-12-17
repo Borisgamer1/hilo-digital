@@ -5,8 +5,22 @@
 //
 // Usage:
 //   const sfx = createSfx();
-//   button.addEventListener('click', () => { sfx.unlock(); sfx.play('click'); });
+//   document.addEventListener('click', () => { sfx.unlock(); sfx.play('click'); });
 //   sfx.play('hilo');
+//
+// Voice management (important for fast bot turns and long evenings):
+//  - Every play() builds one "voice" with its own dry/wet bus. All oscillators,
+//    buffers, filters and gain nodes of that voice are tracked.
+//  - When the voice has finished, a timer stops its sources and disconnects
+//    every node. Nothing stays wired into the graph, so the audio thread does
+//    not accumulate thousands of silent nodes over time.
+//  - Identical cues in a burst are coalesced instead of stacking, long cues
+//    (HiLo, last round, win ...) never cut each other off, and hard caps on
+//    live voices and live audio nodes prevent graph floods when events arrive
+//    faster than sounds can finish.
+//  - When the AudioContext is suspended/interrupted the player stops scheduling
+//    (no queued nodes while time is frozen) and resumes cleanly on the next
+//    unlock()/user gesture. Errors never reach gameplay.
 //
 // play() never throws and stays silent until unlock() was called from a user
 // gesture (browser autoplay rules).
@@ -28,7 +42,16 @@ export type SfxName =
   | 'win'
   | 'turn'
   | 'warn'
-  | 'error';
+  | 'error'
+  | 'rank';
+
+export interface SfxStats {
+  activeVoices: number;
+  createdVoices: number;
+  droppedVoices: number;
+  activeNodes: number;
+  contextState: string;
+}
 
 export interface SfxPlayer {
   unlock(): void;
@@ -37,10 +60,39 @@ export interface SfxPlayer {
   isUnlocked(): boolean;
   isSupported(): boolean;
   play(name: SfxName): void;
+  getStats(): SfxStats;
   dispose(): void;
 }
 
 const MASTER_LEVEL = 0.62;
+/** Hard cap of simultaneously alive voices; new cues are dropped above it. */
+const MAX_VOICES = 14;
+/** Node budget across all live voices; protects slow TV audio threads. */
+const MAX_NODES = 460;
+/** Identical cues within this window (seconds) are treated as one burst. */
+const BURST_WINDOW = 0.16;
+/** Long, musical cues are never restarted while they are still sounding. */
+const LONG_CUES: { [key: string]: boolean } = {
+  deal: true,
+  hilo: true,
+  hiloChoice: true,
+  lastRound: true,
+  roundEnd: true,
+  double: true,
+  turn: true,
+  win: true,
+  rank: true,
+};
+
+interface Voice {
+  name: SfxName;
+  startedAt: number;
+  endAt: number;
+  nodes: any[];
+  sources: any[];
+  timer: any;
+  cleaned: boolean;
+}
 
 export function createSfx(): SfxPlayer {
   let enabled = true;
@@ -50,7 +102,15 @@ export function createSfx(): SfxPlayer {
   let dryBus: any = null;
   let reverbIn: any = null;
   let noiseBuf: any = null;
+  let silentBuf: any = null;
+  let silentPrimed = false;
   let disposed = false;
+  let lastResumeAt = 0;
+  let stateListener: any = null;
+
+  const voices: Voice[] = [];
+  let builtVoice: Voice | null = null;
+  const stats = { createdVoices: 0, droppedVoices: 0 };
 
   function audioCtor(): any {
     if (typeof window === 'undefined') return null;
@@ -60,6 +120,15 @@ export function createSfx(): SfxPlayer {
 
   function isSupported(): boolean {
     return !!audioCtor();
+  }
+
+  function contextState(): string {
+    if (!ctx) return 'none';
+    try {
+      return String(ctx.state || '');
+    } catch (e) {
+      return '';
+    }
   }
 
   function buildNoise(c: any): any {
@@ -90,6 +159,22 @@ export function createSfx(): SfxPlayer {
       }
     }
     return buf;
+  }
+
+  function onContextStateChange(): void {
+    // Nothing to schedule here: play() checks the live state before every cue.
+    // If the context closed unexpectedly, drop the stale graph so the next
+    // unlock() can rebuild it.
+    if (ctx && contextState() === 'closed') {
+      dropVoices();
+      ctx = null;
+      master = null;
+      dryBus = null;
+      reverbIn = null;
+      noiseBuf = null;
+      silentBuf = null;
+      silentPrimed = false;
+    }
   }
 
   function ensureContext(): any {
@@ -143,11 +228,73 @@ export function createSfx(): SfxPlayer {
       }
 
       noiseBuf = buildNoise(ctx);
+      silentBuf = ctx.createBuffer(1, 1, ctx.sampleRate || 44100);
+      silentPrimed = false;
     } catch (e) {
+      try { if (ctx && ctx.close) ctx.close(); } catch (e2) { /* ignore */ }
       ctx = null;
       master = null;
+      dryBus = null;
+      reverbIn = null;
+      noiseBuf = null;
+      silentBuf = null;
+      return null;
     }
+    try {
+      stateListener = function (): void { onContextStateChange(); };
+      if (typeof ctx.addEventListener === 'function') ctx.addEventListener('statechange', stateListener);
+      else ctx.onstatechange = stateListener;
+    } catch (e) { /* state changes are also read lazily in play() */ }
     return ctx;
+  }
+
+  function dropContextRefs(): void {
+    try {
+      if (ctx && stateListener) {
+        if (typeof ctx.removeEventListener === 'function') ctx.removeEventListener('statechange', stateListener);
+        else ctx.onstatechange = null;
+      }
+    } catch (e) { /* ignore */ }
+    stateListener = null;
+    ctx = null;
+    master = null;
+    dryBus = null;
+    reverbIn = null;
+    noiseBuf = null;
+    silentBuf = null;
+    silentPrimed = false;
+  }
+
+  function tryResume(force?: boolean): void {
+    const c = ctx;
+    if (!c || contextState() === 'closed') return;
+    if (typeof c.resume !== 'function') return;
+    const wall = Date.now();
+    if (!force && wall - lastResumeAt < 500) return;
+    lastResumeAt = wall;
+    try {
+      const p: any = c.resume();
+      if (p && p.catch) p.catch(function () { /* audio stays optional */ });
+    } catch (e) { /* audio stays optional */ }
+  }
+
+  /** One silent frame inside the gesture: unlocks stricter mobile browsers. */
+  function primeSilent(c: any): void {
+    if (!silentBuf) return;
+    try {
+      const src = c.createBufferSource();
+      src.buffer = silentBuf;
+      src.connect(c.destination);
+      let done = false;
+      const cleanup = function (): void {
+        if (done) return;
+        done = true;
+        try { src.disconnect(); } catch (e) { /* ignore */ }
+      };
+      try { src.onended = cleanup; } catch (e) { /* ignore */ }
+      src.start(0);
+      setTimeout(cleanup, 220);
+    } catch (e) { /* audio stays optional */ }
   }
 
   function unlock(): void {
@@ -155,37 +302,103 @@ export function createSfx(): SfxPlayer {
     unlocked = true;
     const c = ensureContext();
     if (!c) return;
-    try {
-      if (c.state === 'suspended' && typeof c.resume === 'function') {
-        const p: any = c.resume();
-        if (p && p.catch) p.catch(function () { /* audio stays optional */ });
-      }
-      // Silent one-frame source: unlocks playback on stricter mobile browsers.
-      const src = c.createBufferSource();
-      const silent = c.createBuffer(1, 1, c.sampleRate || 44100);
-      src.buffer = silent;
-      src.connect(c.destination);
-      src.start(0);
-    } catch (e) { /* audio stays optional */ }
+    const state = contextState();
+    if (state === 'closed') {
+      dropContextRefs();
+      return;
+    }
+    if (state !== 'running') {
+      tryResume(true);
+      primeSilent(c);
+    } else if (!silentPrimed) {
+      silentPrimed = true;
+      primeSilent(c);
+    }
   }
 
   // -------------------------------------------------------------------------
-  // Low-level voices
+  // Voice lifecycle
   // -------------------------------------------------------------------------
 
+  function cleanupVoice(v: Voice): void {
+    if (v.cleaned) return;
+    v.cleaned = true;
+    if (v.timer) {
+      clearTimeout(v.timer);
+      v.timer = null;
+    }
+    let i = 0;
+    for (i = 0; i < v.sources.length; i++) {
+      try { if (v.sources[i].stop) v.sources[i].stop(0); } catch (e) { /* already stopped */ }
+      try { v.sources[i].onended = null; } catch (e) { /* ignore */ }
+    }
+    for (i = 0; i < v.nodes.length; i++) {
+      try { v.nodes[i].disconnect(); } catch (e) { /* ignore */ }
+    }
+    v.sources = [];
+    v.nodes = [];
+    const idx = voices.indexOf(v);
+    if (idx >= 0) voices.splice(idx, 1);
+  }
+
+  function dropVoices(): void {
+    const copy = voices.slice();
+    let i = 0;
+    for (i = 0; i < copy.length; i++) cleanupVoice(copy[i]);
+  }
+
+  /** Catches voices whose timer was throttled (background tab, sleep). */
+  function pruneVoices(): void {
+    if (!ctx) return;
+    const t = ctx.currentTime || 0;
+    const copy = voices.slice();
+    let i = 0;
+    for (i = 0; i < copy.length; i++) {
+      const v = copy[i];
+      if (!v.cleaned && t > v.endAt + 0.4) cleanupVoice(v);
+    }
+  }
+
+  function reg<T>(node: T): T {
+    if (builtVoice) builtVoice.nodes.push(node);
+    return node;
+  }
+
+  function regSource(src: any): any {
+    if (builtVoice) {
+      builtVoice.nodes.push(src);
+      builtVoice.sources.push(src);
+    }
+    return src;
+  }
+
+  function noteEnd(time: number): void {
+    if (builtVoice && time > builtVoice.endAt) builtVoice.endAt = time;
+  }
+
+  // -------------------------------------------------------------------------
+  // Low-level voices (all nodes belong to the current builtVoice)
+  // -------------------------------------------------------------------------
+
+  // Each voice keeps its own little dry/wet gain stage (busDryNow/busWetNow)
+  // so cleanup can cut the voice cleanly out of the persistent buses.
+  let busDryNow: any = null;
+  let busWetNow: any = null;
+
   function route(node: any, reverb: number): void {
-    node.connect(dryBus);
-    if (reverb > 0 && reverbIn) {
-      const send = ctx.createGain();
+    if (!busDryNow) return;
+    node.connect(busDryNow);
+    if (reverb > 0 && busWetNow) {
+      const send = reg(ctx.createGain());
       send.gain.value = reverb;
       node.connect(send);
-      send.connect(reverbIn);
+      send.connect(busWetNow);
     }
   }
 
   /** Gain envelope: fast precise attack, exponential decay to silence. */
   function envGain(t: number, attack: number, peak: number, dur: number): any {
-    const g = ctx.createGain();
+    const g = reg(ctx.createGain());
     const safePeak = Math.max(0.0002, peak);
     const a = Math.max(0.003, attack);
     g.gain.setValueAtTime(0.0001, t);
@@ -196,7 +409,7 @@ export function createSfx(): SfxPlayer {
 
   /** ADSR-ish envelope for sustained voices like brass. */
   function brassGain(t: number, attack: number, peak: number, hold: number, release: number): any {
-    const g = ctx.createGain();
+    const g = reg(ctx.createGain());
     const safePeak = Math.max(0.0002, peak);
     const a = Math.max(0.004, attack);
     const h = Math.max(a + 0.01, hold);
@@ -217,7 +430,7 @@ export function createSfx(): SfxPlayer {
     attack: number,
     reverb: number
   ): void {
-    const osc = ctx.createOscillator();
+    const osc = regSource(ctx.createOscillator());
     osc.type = type;
     osc.frequency.setValueAtTime(Math.max(20, f0), t);
     if (f1 !== f0) {
@@ -227,7 +440,9 @@ export function createSfx(): SfxPlayer {
     osc.connect(g);
     route(g, reverb);
     osc.start(t);
-    osc.stop(t + Math.max(0.06, dur) + 0.05);
+    const stopAt = t + Math.max(0.06, dur) + 0.05;
+    osc.stop(stopAt);
+    noteEnd(stopAt);
   }
 
   function noise(
@@ -242,10 +457,10 @@ export function createSfx(): SfxPlayer {
     reverb: number
   ): void {
     if (!noiseBuf) return;
-    const src = ctx.createBufferSource();
+    const src = regSource(ctx.createBufferSource());
     src.buffer = noiseBuf;
     src.loop = true;
-    const filt = ctx.createBiquadFilter();
+    const filt = reg(ctx.createBiquadFilter());
     filt.type = filterType;
     filt.Q.value = q;
     filt.frequency.setValueAtTime(Math.max(30, f0), t);
@@ -258,11 +473,13 @@ export function createSfx(): SfxPlayer {
     route(g, reverb);
     const offset = Math.random() * 0.8;
     src.start(t, offset);
-    src.stop(t + Math.max(0.06, dur) + 0.05);
+    const stopAt = t + Math.max(0.06, dur) + 0.05;
+    src.stop(stopAt);
+    noteEnd(stopAt);
   }
 
   function thump(t: number, f0: number, f1: number, dur: number, peak: number, reverb: number): void {
-    const osc = ctx.createOscillator();
+    const osc = regSource(ctx.createOscillator());
     osc.type = 'sine';
     osc.frequency.setValueAtTime(f0, t);
     osc.frequency.exponentialRampToValueAtTime(Math.max(24, f1), t + dur * 0.85);
@@ -270,7 +487,9 @@ export function createSfx(): SfxPlayer {
     osc.connect(g);
     route(g, reverb);
     osc.start(t);
-    osc.stop(t + dur + 0.06);
+    const stopAt = t + dur + 0.06;
+    osc.stop(stopAt);
+    noteEnd(stopAt);
   }
 
   /** Additive bell: a few inharmonic sine partials, each decaying on its own. */
@@ -286,7 +505,7 @@ export function createSfx(): SfxPlayer {
     const weights = bright ? [1, 0.46, 0.28, 0.17, 0.1] : [1, 0.38, 0.2, 0.1];
     let i = 0;
     for (i = 0; i < ratios.length; i++) {
-      const osc = ctx.createOscillator();
+      const osc = regSource(ctx.createOscillator());
       osc.type = 'sine';
       const f = freq * ratios[i];
       if (f > 9000) continue;
@@ -296,7 +515,9 @@ export function createSfx(): SfxPlayer {
       osc.connect(g);
       route(g, reverb * (i === 0 ? 1 : 0.7));
       osc.start(t);
-      osc.stop(t + partDur + 0.06);
+      const stopAt = t + partDur + 0.06;
+      osc.stop(stopAt);
+      noteEnd(stopAt);
     }
   }
 
@@ -312,7 +533,7 @@ export function createSfx(): SfxPlayer {
   ): void {
     const hold = t + dur * 0.72;
     const release = dur * 0.28;
-    const filt = ctx.createBiquadFilter();
+    const filt = reg(ctx.createBiquadFilter());
     filt.type = 'lowpass';
     filt.Q.value = 0.7;
     filt.frequency.setValueAtTime(Math.min(cutoffPeak, Math.max(180, freq * 2.2)), t);
@@ -320,34 +541,34 @@ export function createSfx(): SfxPlayer {
     filt.frequency.exponentialRampToValueAtTime(Math.max(160, freq * 1.8), hold + release);
 
     const g = brassGain(t, attack, peak, hold, release);
-    const oscs: any[] = [];
     const detunes = [-6, 5, 0];
     const types = ['sawtooth', 'sawtooth', 'triangle'];
     const levels = [0.36, 0.36, 0.32];
     let i = 0;
     for (i = 0; i < 3; i++) {
-      const osc = ctx.createOscillator();
+      const osc = regSource(ctx.createOscillator());
       osc.type = types[i];
       osc.frequency.setValueAtTime(freq, t);
       osc.detune.setValueAtTime(detunes[i], t);
-      const gg = ctx.createGain();
+      const gg = reg(ctx.createGain());
       gg.gain.value = levels[i];
       osc.connect(gg);
       gg.connect(filt);
       osc.start(t);
       osc.stop(hold + release + 0.08);
-      oscs.push(osc);
+      noteEnd(hold + release + 0.08);
     }
     // Sub sine one octave below adds body without extra buzz.
-    const sub = ctx.createOscillator();
+    const sub = regSource(ctx.createOscillator());
     sub.type = 'sine';
     sub.frequency.setValueAtTime(freq / 2, t);
-    const subG = ctx.createGain();
+    const subG = reg(ctx.createGain());
     subG.gain.value = 0.42;
     sub.connect(subG);
     subG.connect(filt);
     sub.start(t);
     sub.stop(hold + release + 0.08);
+    noteEnd(hold + release + 0.08);
     filt.connect(g);
     route(g, reverb);
   }
@@ -510,19 +731,132 @@ export function createSfx(): SfxPlayer {
       thump(t, 140, 78, 0.13, 0.14, 0.02);
       noise(t, 0.065, 0.06, 'lowpass', 560, 300, 0.8, 0.005, 0);
       tone('triangle', 185, 150, t, 0.11, 0.03, 0.006, 0.02);
+    } else if (name === 'rank') {
+      // Bright mallet pluck for leaderboard rows flying in.
+      thump(t, 196, 130, 0.09, 0.05, 0.08);
+      bell(t, 659.25, 0.24, 0.055, 0.22, true);
+      tone('triangle', 329.63, 329.63, t, 0.14, 0.038, 0.006, 0.12);
+      noise(t, 0.016, 0.03, 'highpass', 3000, 3400, 0.6, 0.002, 0);
     }
+  }
+
+  function startVoice(name: SfxName): Voice | null {
+    const c = ctx;
+    if (!c || !dryBus) return null;
+    const t0 = c.currentTime || 0;
+    let dry: any = null;
+    let wet: any = null;
+    try {
+      dry = c.createGain();
+      dry.gain.value = 1;
+      dry.connect(dryBus);
+      if (reverbIn) {
+        wet = c.createGain();
+        wet.gain.value = 1;
+        wet.connect(reverbIn);
+      }
+    } catch (e) {
+      try { if (dry) dry.disconnect(); } catch (e2) { /* ignore */ }
+      try { if (wet) wet.disconnect(); } catch (e2) { /* ignore */ }
+      return null;
+    }
+    const v: Voice = {
+      name: name,
+      startedAt: t0,
+      endAt: t0,
+      nodes: [dry],
+      sources: [],
+      timer: null,
+      cleaned: false,
+    };
+    if (wet) v.nodes.push(wet);
+    builtVoice = v;
+    busDryNow = dry;
+    busWetNow = wet;
+    try {
+      cue(name);
+    } catch (e) {
+      // Never break gameplay because a cue could not be built.
+      builtVoice = null;
+      busDryNow = null;
+      busWetNow = null;
+      cleanupVoice(v);
+      return null;
+    }
+    builtVoice = null;
+    busDryNow = null;
+    busWetNow = null;
+    voices.push(v);
+    const endAt = v.endAt > t0 ? v.endAt : t0 + 0.2;
+    v.endAt = endAt;
+    const delayMs = Math.max(90, Math.ceil((endAt - (c.currentTime || 0)) * 1000) + 260);
+    v.timer = setTimeout(function () {
+      v.timer = null;
+      cleanupVoice(v);
+    }, delayMs);
+    return v;
+  }
+
+  function activeNodeCount(): number {
+    let nodes = 0;
+    let i = 0;
+    for (i = 0; i < voices.length; i++) {
+      if (!voices[i].cleaned) nodes += voices[i].nodes.length;
+    }
+    return nodes;
+  }
+
+  function allowVoice(name: SfxName): boolean {
+    const t = ctx.currentTime || 0;
+    let i = 0;
+    for (i = 0; i < voices.length; i++) {
+      const v = voices[i];
+      if (v.cleaned || v.name !== name) continue;
+      if (t - v.startedAt < BURST_WINDOW) return false;
+      if (LONG_CUES[name] && t < v.endAt - 0.12) return false;
+    }
+    if (voices.length >= MAX_VOICES) return false;
+    if (activeNodeCount() >= MAX_NODES) return false;
+    return true;
   }
 
   function play(name: SfxName): void {
     if (disposed || !enabled || !unlocked) return;
-    const c = ctx;
-    if (!c || c.state === 'closed') return;
     try {
-      if (c.state === 'suspended' && typeof c.resume === 'function') {
-        const p: any = c.resume();
-        if (p && p.catch) p.catch(function () { /* audio stays optional */ });
+      let c = ctx;
+      if (!c) {
+        c = ensureContext();
+        if (!c) return;
       }
-      cue(name);
+      const state = contextState();
+      if (state === 'closed') {
+        dropContextRefs();
+        c = ensureContext();
+        if (!c) return;
+      }
+      if (state !== 'running') {
+        // Never queue nodes onto a frozen clock: try to resume and skip this cue.
+        tryResume(false);
+        stats.droppedVoices += 1;
+        return;
+      }
+      pruneVoices();
+      if (!allowVoice(name)) {
+        stats.droppedVoices += 1;
+        return;
+      }
+      const v = startVoice(name);
+      if (!v) {
+        stats.droppedVoices += 1;
+        return;
+      }
+      stats.createdVoices += 1;
+      if (activeNodeCount() > MAX_NODES) {
+        // This cue alone would push the graph past the budget: roll it back.
+        cleanupVoice(v);
+        stats.createdVoices -= 1;
+        stats.droppedVoices += 1;
+      }
     } catch (e) {
       // Audio is optional; never break gameplay.
     }
@@ -531,7 +865,9 @@ export function createSfx(): SfxPlayer {
   return {
     unlock: unlock,
     setEnabled: function (on: boolean): void {
-      enabled = !!on;
+      const next = !!on;
+      if (!next && enabled) dropVoices();
+      enabled = next;
     },
     isEnabled: function (): boolean {
       return enabled;
@@ -541,15 +877,21 @@ export function createSfx(): SfxPlayer {
     },
     isSupported: isSupported,
     play: play,
+    getStats: function (): SfxStats {
+      return {
+        activeVoices: voices.length,
+        createdVoices: stats.createdVoices,
+        droppedVoices: stats.droppedVoices,
+        activeNodes: activeNodeCount(),
+        contextState: contextState(),
+      };
+    },
     dispose: function (): void {
       disposed = true;
       unlocked = false;
+      dropVoices();
       const c = ctx;
-      ctx = null;
-      master = null;
-      dryBus = null;
-      reverbIn = null;
-      noiseBuf = null;
+      dropContextRefs();
       if (c && typeof c.close === 'function') {
         try {
           const p: any = c.close();

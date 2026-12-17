@@ -120,6 +120,8 @@ const poolCenter = byId('poolCenter');
 const fxLayer = byId('fxLayer');
 const statusbarEl = byId('statusbar');
 const statusRight = byId('statusRight');
+const turnIndicator = byId('turnIndicator');
+const pool = byId('pool');
 const bannerEl = byId('banner');
 const lastRoundEl = byId('lastRound');
 const resultOverlay = byId('resultOverlay');
@@ -190,6 +192,8 @@ interface LayoutDef {
   fs: number;
   header: number;
   pad: number;
+  /** Vertical centre of the two-pile pool inside the 916 px game area. */
+  poolY: number;
   positions: { x: number; y: number }[];
 }
 
@@ -199,56 +203,64 @@ interface SeatDims {
 }
 
 // Positions are relative to the 1876 x 916 game area inside the felt.
-// The enlarged pool (draw pile, held card, discard pile) sits in the centre:
-// x 598..1278, y 308..608. The 3x3 fields are a little smaller than before.
-// Seat rows keep equal margins to the game-area edges (4-5 px in compact
-// layouts, 180 px top/bottom in the 2-player layout).
+// The pool is now just the draw pile and the discard pile sitting close
+// together (348 x 278, centred at x = 938); the held card floats above the
+// table instead of taking a slot between the piles. That frees the sides:
+// 2, 3 and 4 players get much larger 3x3 fields, 5 and 6 players use the full
+// width and tighter headers. Seat rows keep small, equal margins (2-6 px) to
+// the game-area edges; the 2-player fields are vertically centred.
 function getLayout(n: number): LayoutDef {
   if (n <= 2) {
     return {
-      fs: 10,
-      header: 54,
-      pad: 10,
-      positions: [{ x: 60, y: 180 }, { x: 1477, y: 180 }],
+      fs: 15.5,
+      header: 70,
+      pad: 12,
+      poolY: 458,
+      positions: [{ x: 24, y: 43 }, { x: 1344, y: 43 }],
     };
   }
   if (n === 3) {
+    // Pool sits a little higher so the bottom-centre seat can grow.
     return {
-      fs: 5,
-      header: 32,
+      fs: 7.8,
+      header: 42,
       pad: 8,
-      positions: [{ x: 70, y: 5 }, { x: 1621, y: 5 }, { x: 845, y: 613 }],
+      poolY: 326,
+      positions: [{ x: 24, y: 6 }, { x: 1583, y: 6 }, { x: 804, y: 473 }],
     };
   }
   if (n === 4) {
     return {
-      fs: 6.4,
-      header: 34,
-      pad: 8,
+      fs: 8.1,
+      header: 40,
+      pad: 7,
+      poolY: 458,
       positions: [
-        { x: 320, y: 4 }, { x: 1329, y: 4 },
-        { x: 320, y: 547 }, { x: 1329, y: 547 },
+        { x: 24, y: 6 }, { x: 1576, y: 6 },
+        { x: 24, y: 463 }, { x: 1576, y: 463 },
       ],
     };
   }
   if (n === 5) {
     return {
-      fs: 5,
-      header: 32,
-      pad: 8,
+      fs: 5.3,
+      header: 28,
+      pad: 6,
+      poolY: 455,
       positions: [
-        { x: 120, y: 5 }, { x: 845, y: 5 }, { x: 1570, y: 5 },
-        { x: 664, y: 613 }, { x: 1027, y: 613 },
+        { x: 24, y: 5 }, { x: 843, y: 5 }, { x: 1662, y: 5 },
+        { x: 434, y: 601 }, { x: 1252, y: 601 },
       ],
     };
   }
   return {
-    fs: 5,
-    header: 32,
-    pad: 8,
+    fs: 5.3,
+    header: 28,
+    pad: 6,
+    poolY: 455,
     positions: [
-      { x: 120, y: 5 }, { x: 845, y: 5 }, { x: 1570, y: 5 },
-      { x: 120, y: 613 }, { x: 845, y: 613 }, { x: 1570, y: 613 },
+      { x: 24, y: 5 }, { x: 843, y: 5 }, { x: 1662, y: 5 },
+      { x: 24, y: 601 }, { x: 843, y: 601 }, { x: 1662, y: 601 },
     ],
   };
 }
@@ -550,7 +562,8 @@ function renderLobby(v: GameView, newEvents: GameEvent[]): void {
 
 function buildSeat(p: PlayerView, layout: LayoutDef, dims: SeatDims, pos: { x: number; y: number }): SeatRefs {
   const el = document.createElement('div');
-  el.className = 'seat' + (layout.fs < 6.5 ? ' is-compact' : '') + (layout.fs <= 5.5 ? ' is-tiny' : '');
+  const sizeCls = layout.fs >= 10 ? ' is-large' : (layout.fs >= 6.5 ? ' is-mid' : '');
+  el.className = 'seat' + sizeCls + (layout.fs < 6.5 ? ' is-compact' : '') + (layout.fs <= 5.5 ? ' is-tiny' : '');
   el.setAttribute('data-player-id', p.id);
   el.style.left = String(pos.x) + 'px';
   el.style.top = String(pos.y) + 'px';
@@ -624,6 +637,7 @@ function rebuildTable(v: GameView, animateDeal: boolean): void {
     const pos = layout.positions[i] || layout.positions[layout.positions.length - 1];
     seatEls[p.id] = buildSeat(p, layout, dims, pos);
   }
+  pool.style.top = String(layout.poolY) + 'px';
   rebuildPool(v);
   tablePlayerKey = v.players.map(function (p) { return p.id + ':' + p.seat; }).join('|');
   tableBuilt = true;
@@ -926,26 +940,23 @@ function syncPool(v: GameView, initial: boolean): void {
   let centerKey = '';
   let centerHtml = '';
   if (pending) {
-    const name = playerName(v, pending.playerId);
-    // The held card is public and shown large in the middle of the table.
+    // The held card is public and floats large above the whole table; the turn
+    // indicator in the bottom bar says who is drawing / taking it.
     centerKey = 'pending|' + pending.playerId + '|' + pending.source + '|' + pending.card.id;
     centerHtml =
-      '<div class="pool-hold"><div class="card is-faceup">' + cardInnerHtml(pending.card) + '</div></div>' +
-      '<div class="pool-center-text"><b>' + esc(name) + '</b> ' + (pending.source === 'draw' ? 'zieht' : 'nimmt') + '</div>';
+      '<div class="pool-hold' + (pending.source === 'discard' ? ' is-from-discard' : ' is-from-draw') + '">' +
+      '<div class="card is-faceup">' + cardInnerHtml(pending.card) + '</div></div>';
   } else if (ph) {
     const name = playerName(v, ph.playerId);
     centerKey = 'hilochoice|' + ph.playerId + '|' + ph.cells.join(',');
     centerHtml =
+      '<div class="pool-hilo-card">' +
       '<div class="pool-hilo-badge">HiLo</div>' +
-      '<div class="pool-center-text"><b>' + esc(name) + '</b> wählt</div>';
+      '<div class="pool-center-text"><b>' + esc(name) + '</b> wählt</div>' +
+      '</div>';
   } else {
-    let label = '';
-    if (v.phase === 'reveal2') label = 'Startkarten';
-    else if (v.phase === 'roundEnd') label = 'Gewertet';
-    else if (v.phase === 'gameOver') label = 'Beendet';
-    else if (v.phase === 'playing' && v.currentPlayerId) label = playerName(v, v.currentPlayerId) + ' am Zug';
-    centerKey = 'idle|' + v.phase + '|' + (v.currentPlayerId || '') + '|' + label;
-    centerHtml = label ? '<div class="pool-idle-label">' + esc(label) + '</div>' : '';
+    centerKey = 'idle|' + v.phase + '|' + (v.currentPlayerId || '');
+    centerHtml = '';
   }
   if (centerKey !== prevCenterKey) {
     poolRefs.centerKey = centerKey;
@@ -959,8 +970,8 @@ function syncPool(v: GameView, initial: boolean): void {
       const from = rectInGame(pending.source === 'discard' ? poolRefs.discardTop : poolRefs.drawTop);
       const to = cardEl ? rectInGame(cardEl) : null;
       poolRefs.pendingCardRect = to || oldPendingRect;
-      if (cardEl && from && to) {
-        animateFlight(cardEl, from, to, { duration: 780, arc: -84, rot: pending.source === 'discard' ? 6 : -8 });
+      if (cardEl && from && to && !initial) {
+        animateFlight(cardEl, from, to, { duration: 780, arc: -96, rot: pending.source === 'discard' ? 7 : -9 });
       }
       if (!initial) pulsePile(pending.source === 'discard' ? discardPile : drawPile, 'is-pulled', 860, 0);
     } else {
@@ -1267,10 +1278,76 @@ function renderTopbar(v: GameView): void {
   }
 }
 
+let turnIndKey = '';
+let turnIndPlayer = '';
+
+/** "Who is up" lives at the bottom centre, inside the status bar. */
+function renderTurnIndicator(v: GameView): void {
+  let key = '';
+  let html = '';
+  let cls = '';
+  let playerId = '';
+  if (v.phase === 'reveal2') {
+    const waiting: string[] = [];
+    let i = 0;
+    for (i = 0; i < v.players.length; i++) {
+      if (v.players[i].initialRevealed < 2) waiting.push(v.players[i].name);
+    }
+    if (waiting.length > 0) {
+      const who = waiting.length <= 2 ? joinNames(waiting) : String(waiting.length) + ' Spieler';
+      key = 'reveal|' + who;
+      html =
+        '<span class="turn-dot"></span>' +
+        '<span class="turn-label">Startkarten</span>' +
+        '<span class="turn-name">' + esc(who) + '</span>';
+    }
+  } else if (v.phase === 'playing' && v.currentPlayerId) {
+    const cur = findPlayer(v, v.currentPlayerId);
+    playerId = v.currentPlayerId;
+    let label = 'Am Zug';
+    let act = '';
+    if (v.pendingHilo && v.pendingHilo.playerId === v.currentPlayerId) {
+      label = 'HiLo';
+      act = 'wählt die Richtung';
+      cls = ' is-hilo';
+    } else if (v.pending && v.pending.playerId === v.currentPlayerId) {
+      act = v.pending.source === 'draw' ? 'zieht' : 'nimmt';
+      cls = ' is-pending';
+    } else if (v.finishing) {
+      act = 'letzter Zug';
+    }
+    key = 'turn|' + v.currentPlayerId + '|' + label + '|' + act;
+    html =
+      '<span class="turn-dot"></span>' +
+      '<span class="turn-label">' + label + '</span>' +
+      '<span class="turn-name">' + esc(cur ? cur.name : '') + '</span>' +
+      (act ? '<span class="turn-act">' + esc(act) + '</span>' : '');
+  }
+  if (key === turnIndKey) return;
+  const newPlayer = key.indexOf('turn|') === 0 ? playerId : '';
+  const switched = !!turnIndPlayer && !!newPlayer && turnIndPlayer !== newPlayer;
+  turnIndKey = key;
+  turnIndPlayer = newPlayer;
+  if (!html) {
+    turnIndicator.innerHTML = '';
+    turnIndicator.className = 'turn-ind is-empty';
+    return;
+  }
+  turnIndicator.innerHTML = html;
+  turnIndicator.className = 'turn-ind' + cls;
+  forceReflow(turnIndicator);
+  turnIndicator.classList.add('is-switch');
+  (function (el: HTMLElement) {
+    setTimeout(function () { el.classList.remove('is-switch'); }, 560);
+  })(turnIndicator);
+  if (switched) playSfx('tick');
+}
+
 function renderStatusbar(v: GameView): void {
   const rightHtml =
     '<span class="status-code">' + iconSvg('qr') + '<span>Code</span><b>' + esc(v.roomCode) + '</b></span>';
   if (statusRight.innerHTML !== rightHtml) statusRight.innerHTML = rightHtml;
+  renderTurnIndicator(v);
 }
 
 // ---------------------------------------------------------------------------
@@ -1321,12 +1398,24 @@ function countNumber(el: HTMLElement | null, from: number, to: number, ms: numbe
   });
 }
 
+const ROUND_ROW_START = 260;
+const ROUND_ROW_STEP = 280;
+const GO_ROW_START = 460;
+const GO_ROW_STEP = 240;
+
 function buildRoundResultHtml(v: GameView): string {
   const res = v.roundResult as RoundResult;
+  // Lower round points are better: rank the rows from best to worst.
+  const sorted = res.results.slice().sort(function (a, b) {
+    if (a.points !== b.points) return a.points - b.points;
+    const pa = findPlayer(v, a.playerId);
+    const pb = findPlayer(v, b.playerId);
+    return (pa ? pa.seat : 0) - (pb ? pb.seat : 0);
+  });
   let rows = '';
   let i = 0;
-  for (i = 0; i < res.results.length; i++) {
-    const r = res.results[i];
+  for (i = 0; i < sorted.length; i++) {
+    const r = sorted[i];
     const p = findPlayer(v, r.playerId);
     const isEnder = r.playerId === res.enderId;
     let chips = '';
@@ -1337,13 +1426,14 @@ function buildRoundResultHtml(v: GameView): string {
       chips += '<span class="score-chip' + (vv < 0 ? ' is-neg' : '') + '">' + esc(formatSigned(vv)) + '</span>';
     }
     if (chips === '') chips = '<span class="score-chip is-zero">leer</span>';
-    const rowDelay = 120 + i * 300;
+    const rowDelay = ROUND_ROW_START + i * ROUND_ROW_STEP;
     const totalVal = res.totals[r.playerId];
     rows +=
-      '<div class="score-row' + (isEnder ? ' is-ender' : '') + (r.doubled ? ' is-doubled' : '') + '"' +
+      '<div class="score-row score-rank' + (isEnder ? ' is-ender' : '') + (r.doubled ? ' is-doubled' : '') + (i === 0 ? ' is-best' : '') + '"' +
       ' data-raw="' + String(r.raw) + '" data-points="' + String(r.points) + '" data-cards="' + String(values.length) + '"' +
-      ' data-doubled="' + (r.doubled ? '1' : '0') + '" data-total="' + esc(String(totalVal)) + '"' +
+      ' data-doubled="' + (r.doubled ? '1' : '0') + '" data-total="' + esc(String(totalVal)) + '" data-rank="' + String(i + 1) + '"' +
       ' style="animation-delay:' + String(rowDelay) + 'ms">' +
+      '<span class="rank-badge" aria-hidden="true">' + String(i + 1) + '</span>' +
       '<div class="score-who">' +
       '<span class="score-name">' + esc(p ? p.name : r.playerId) + '</span>' +
       (isEnder ? '<span class="tag">Rundenende</span>' : '') +
@@ -1362,7 +1452,7 @@ function buildRoundResultHtml(v: GameView): string {
     '<div class="result-head"><div>' +
     '<div class="result-kicker">Wertung</div>' +
     '<h2 class="result-title">Runde ' + String(res.roundNumber) + '</h2>' +
-    '</div></div>' +
+    '</div><div class="result-head-right"><span class="result-pill">' + iconSvg('spark') + '<span>Rangliste</span></span></div></div>' +
     '<div class="score-rows">' + rows + '</div>' +
     '</div>'
   );
@@ -1386,9 +1476,9 @@ function buildGameOverHtml(v: GameView): string {
     if (i > 0 && p.total !== sorted[i - 1].total) rank = i + 1;
     const isWinner = res.championIds.indexOf(p.id) >= 0;
     standings +=
-      '<div class="standing-row go-row' + (isWinner ? ' is-winner' : '') + '">' +
-      '<span class="standing-rank">' + String(rank) + '.</span>' +
-      '<span class="standing-name">' + esc(p.name) + (isWinner ? iconSvg('crown') : '') + '</span>' +
+      '<div class="standing-row go-row' + (isWinner ? ' is-winner' : '') + '" data-total="' + esc(String(p.total)) + '" data-rank="' + String(rank) + '">' +
+      '<span class="standing-rank"><b>' + String(rank) + '</b></span>' +
+      '<span class="standing-name">' + esc(p.name) + (isWinner ? '<span class="win-tag">' + iconSvg('crown') + '<span>Sieger</span></span>' : '') + '</span>' +
       '<span class="standing-pts">' + esc(String(p.total)) + '</span><span class="standing-unit">Pkt.</span>' +
       '</div>';
   }
@@ -1429,7 +1519,10 @@ function buildGameOverHtml(v: GameView): string {
     '<h2 class="result-title">' + iconSvg('crown') + '<span>' + title + '</span></h2>' +
     '</div></div>' +
     '<div class="gameover-cols">' +
-    '<div class="standings">' + standings + '</div>' +
+    '<div class="standings">' +
+    '<h3 class="history-title standings-title">' + iconSvg('spark') + '<span>Rangliste</span></h3>' +
+    '<div class="standings-list">' + standings + '</div>' +
+    '</div>' +
     '<div class="history-panel">' +
     '<h3 class="history-title">' + historyTitle + '</h3>' +
     '<div class="history-scroll"><table class="history-table"><thead>' + head + '</thead><tbody>' + body + '</tbody></table></div>' +
@@ -1439,6 +1532,13 @@ function buildGameOverHtml(v: GameView): string {
   );
 }
 
+function bumpOnce(el: HTMLElement | null, cls: string): void {
+  if (!el) return;
+  el.classList.remove(cls);
+  forceReflow(el);
+  el.classList.add(cls);
+}
+
 function animateResultOverlay(): void {
   clearResultAnimations();
   if (!motionOk()) return;
@@ -1446,7 +1546,7 @@ function animateResultOverlay(): void {
   let i = 0;
   for (i = 0; i < rows.length; i++) {
     (function (row: HTMLElement, idx: number) {
-      const rowDelay = 140 + idx * 300;
+      const rowDelay = ROUND_ROW_START + idx * ROUND_ROW_STEP;
       const raw = parseInt(row.getAttribute('data-raw') || '0', 10);
       const points = parseInt(row.getAttribute('data-points') || '0', 10);
       const total = row.getAttribute('data-total') || '0';
@@ -1456,29 +1556,33 @@ function animateResultOverlay(): void {
       const ptsEl = row.querySelector('.score-points') as HTMLElement | null;
       const multEl = row.querySelector('.score-mult') as HTMLElement | null;
       const totalEl = row.querySelector('.score-total') as HTMLElement | null;
+      // Row lands with a mallet pluck, then its chips pop in one by one.
+      afterAnim(Math.max(0, rowDelay - 110), function () {
+        playSfx('rank');
+      });
       const chips = row.querySelectorAll('.score-chip');
       let c = 0;
       for (c = 0; c < chips.length; c++) {
         (function (ce: HTMLElement, cc: number) {
-          afterAnim(rowDelay + 240 + cc * 85, function () {
+          afterAnim(rowDelay + 250 + cc * 80, function () {
             ce.classList.add('is-in');
             playSfx('tick');
           });
         })(chips[c] as HTMLElement, c);
       }
-      const rawStart = rowDelay + 270 + nCards * 85;
+      const rawStart = rowDelay + 300 + nCards * 80;
       afterAnim(rawStart, function () {
         if (rawEl) rawEl.textContent = '0';
         playSfx('tick');
       });
-      countNumber(rawEl, 0, raw, 420, rawStart + 30, true);
-      const rawEnd = rawStart + 500;
+      countNumber(rawEl, 0, raw, 400, rawStart + 30, true);
+      const rawEnd = rawStart + 470;
       if (doubled) {
         afterAnim(rawEnd, function () {
           if (multEl) multEl.classList.add('is-on');
           playSfx('double');
         });
-        const ptsStart = rawEnd + 320;
+        const ptsStart = rawEnd + 340;
         afterAnim(ptsStart, function () {
           if (ptsEl) {
             ptsEl.textContent = formatSigned(raw);
@@ -1488,14 +1592,10 @@ function animateResultOverlay(): void {
         });
         countNumber(ptsEl, raw, points, 380, ptsStart + 40, true);
         afterAnim(ptsStart + 470, function () {
-          if (ptsEl) {
-            ptsEl.classList.add('is-landed');
-            forceReflow(ptsEl);
-            ptsEl.classList.add('is-pop');
-          }
+          bumpOnce(ptsEl, 'is-pop');
           if (totalEl) {
             totalEl.textContent = total;
-            totalEl.classList.add('is-bumped');
+            bumpOnce(totalEl, 'is-bumped');
           }
           playSfx('place');
         });
@@ -1507,22 +1607,52 @@ function animateResultOverlay(): void {
           }
           if (totalEl) {
             totalEl.textContent = total;
-            totalEl.classList.add('is-bumped');
+            bumpOnce(totalEl, 'is-bumped');
           }
           playSfx('tick');
+          afterAnim(120, function () {
+            bumpOnce(ptsEl, 'is-pop');
+          });
         });
       }
     })(rows[i] as HTMLElement, i);
   }
+
+  // Game over: ranked leaderboard cascades in, points count up, history fades in.
   const goRows = resultOverlay.querySelectorAll('.go-row');
   let g = 0;
   for (g = 0; g < goRows.length; g++) {
     (function (gr: HTMLElement, gg: number) {
-      afterAnim(420 + gg * 140, function () {
+      const rowDelay = GO_ROW_START + gg * GO_ROW_STEP;
+      const total = parseInt(gr.getAttribute('data-total') || '0', 10);
+      const ptsEl = gr.querySelector('.standing-pts') as HTMLElement | null;
+      const isWinner = gr.classList.contains('is-winner');
+      afterAnim(rowDelay - 120, function () {
+        playSfx('rank');
+      });
+      afterAnim(rowDelay, function () {
         gr.classList.add('is-in');
-        playSfx('tick');
+        if (ptsEl) ptsEl.textContent = '0';
+      });
+      if (ptsEl) countNumber(ptsEl, 0, total, 520, rowDelay + 140, false);
+      afterAnim(rowDelay + 700, function () {
+        bumpOnce(ptsEl, 'is-pop');
+        if (isWinner) {
+          gr.classList.add('is-champion');
+          playSfx('double');
+        } else {
+          playSfx('place');
+        }
       });
     })(goRows[g] as HTMLElement, g);
+  }
+  const historyPanel = resultOverlay.querySelector('.history-panel');
+  if (historyPanel && goRows.length > 0) {
+    const historyDelay = GO_ROW_START + (goRows.length - 1) * GO_ROW_STEP + 820;
+    afterAnim(historyDelay, function () {
+      historyPanel.classList.add('is-in');
+      playSfx('place');
+    });
   }
 }
 
@@ -1789,7 +1919,17 @@ function renderDebug(): void {
     sfx: sfx,
     previewLastRound: function (name: string) { showLastRound(name || 'Anna'); },
     getAudioState: function () {
-      return { soundOn: soundOn, unlocked: audioUnlocked, sfxUnlocked: sfx.isUnlocked() };
+      const st = sfx.getStats();
+      return {
+        soundOn: soundOn,
+        unlocked: audioUnlocked,
+        sfxUnlocked: sfx.isUnlocked(),
+        contextState: st.contextState,
+        activeVoices: st.activeVoices,
+        createdVoices: st.createdVoices,
+        droppedVoices: st.droppedVoices,
+        activeNodes: st.activeNodes,
+      };
     },
   };
 }
