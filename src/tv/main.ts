@@ -29,7 +29,6 @@ import {
 } from '../shared/cardMarkup';
 import { HostHandle, HostLinkInfo, HostStatus, createHost } from './host';
 import { createSfx, SfxName, SfxPlayer } from '../shared/sfx';
-import { createNarrator, NarrationOptions, Narrator, NarratorKey } from '../shared/narrator';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -108,7 +107,6 @@ const lobbyLogo = byId('lobbyLogo');
 const lobbyTicket = byId('lobbyTicket');
 const rosterEl = byId('roster');
 const rosterCount = byId('rosterCount');
-const lobbyHint = byId('lobbyHint');
 const gameScreen = byId('gameScreen');
 const feltLogo = byId('feltLogo');
 const seatsLayer = byId('seatsLayer');
@@ -121,7 +119,6 @@ const discardCountEl = byId('discardCount');
 const poolCenter = byId('poolCenter');
 const fxLayer = byId('fxLayer');
 const statusbarEl = byId('statusbar');
-const statusTextEl = byId('statusText');
 const statusRight = byId('statusRight');
 const bannerEl = byId('banner');
 const lastRoundEl = byId('lastRound');
@@ -154,7 +151,6 @@ let lastRoundTimer: any = null;
 let rosterSig = '';
 let bannerTimer: any = null;
 let toastTimer: any = null;
-let statusSig = '';
 
 let stageScale = 1;
 let soundOn = true;
@@ -204,14 +200,16 @@ interface SeatDims {
 
 // Positions are relative to the 1876 x 916 game area inside the felt.
 // The enlarged pool (draw pile, held card, discard pile) sits in the centre:
-// x 598..1278, y 313..603. The 3x3 fields are a little smaller than before.
+// x 598..1278, y 308..608. The 3x3 fields are a little smaller than before.
+// Seat rows keep equal margins to the game-area edges (4-5 px in compact
+// layouts, 180 px top/bottom in the 2-player layout).
 function getLayout(n: number): LayoutDef {
   if (n <= 2) {
     return {
       fs: 10,
       header: 54,
       pad: 10,
-      positions: [{ x: 60, y: 130 }, { x: 1477, y: 130 }],
+      positions: [{ x: 60, y: 180 }, { x: 1477, y: 180 }],
     };
   }
   if (n === 3) {
@@ -219,7 +217,7 @@ function getLayout(n: number): LayoutDef {
       fs: 5,
       header: 32,
       pad: 8,
-      positions: [{ x: 70, y: 0 }, { x: 1621, y: 0 }, { x: 845, y: 613 }],
+      positions: [{ x: 70, y: 5 }, { x: 1621, y: 5 }, { x: 845, y: 613 }],
     };
   }
   if (n === 4) {
@@ -228,8 +226,8 @@ function getLayout(n: number): LayoutDef {
       header: 34,
       pad: 8,
       positions: [
-        { x: 320, y: 0 }, { x: 1329, y: 0 },
-        { x: 320, y: 554 }, { x: 1329, y: 554 },
+        { x: 320, y: 4 }, { x: 1329, y: 4 },
+        { x: 320, y: 547 }, { x: 1329, y: 547 },
       ],
     };
   }
@@ -239,7 +237,7 @@ function getLayout(n: number): LayoutDef {
       header: 32,
       pad: 8,
       positions: [
-        { x: 120, y: 0 }, { x: 845, y: 0 }, { x: 1570, y: 0 },
+        { x: 120, y: 5 }, { x: 845, y: 5 }, { x: 1570, y: 5 },
         { x: 664, y: 613 }, { x: 1027, y: 613 },
       ],
     };
@@ -249,7 +247,7 @@ function getLayout(n: number): LayoutDef {
     header: 32,
     pad: 8,
     positions: [
-      { x: 120, y: 0 }, { x: 845, y: 0 }, { x: 1570, y: 0 },
+      { x: 120, y: 5 }, { x: 845, y: 5 }, { x: 1570, y: 5 },
       { x: 120, y: 613 }, { x: 845, y: 613 }, { x: 1570, y: 613 },
     ],
   };
@@ -369,18 +367,15 @@ function setRoomCode(code: string): void {
   roomCode = normalizeRoomCode(code);
   joinUrl = buildJoinUrl(window.location.href, roomCode, joinBase);
   renderLobbyTicket();
-  if (view) renderStatusbar(view, []);
+  if (view) renderStatusbar(view);
   if (host) renderDebug();
 }
 
 // ---------------------------------------------------------------------------
-// Sound and narrator (Web Audio cues + pre-generated German narrator clips)
+// Sound (Web Audio cues)
 // ---------------------------------------------------------------------------
 
 const sfx: SfxPlayer = createSfx();
-const narrator: Narrator = createNarrator('audio/narrator/', function () {
-  if (soundOn) showToast('Ton: einmal auf den Fernseher tippen');
-});
 
 function loadSoundSetting(): void {
   try {
@@ -402,21 +397,13 @@ function saveSoundSetting(): void {
 function unlockAudio(): void {
   audioUnlocked = true;
   sfx.setEnabled(soundOn);
-  narrator.setEnabled(soundOn);
   sfx.unlock();
-  narrator.unlock();
 }
 
 function playSfx(kind: SfxName): void {
   if (!soundOn || !audioUnlocked) return;
   sfx.setEnabled(true);
   sfx.play(kind);
-}
-
-function say(key: NarratorKey, opts?: NarrationOptions): void {
-  if (!soundOn || !audioUnlocked) return;
-  narrator.setEnabled(true);
-  narrator.speak(key, opts);
 }
 
 function updateSoundButton(): void {
@@ -491,7 +478,6 @@ function showLastRound(name: string): void {
     '<div class="lr-inner">' +
     '<div class="lr-title">Letzte Runde</div>' +
     '<div class="lr-sub">' + esc(name) + ' hat die letzte Karte aufgedeckt</div>' +
-    '<div class="lr-cta">Jeder hat noch <b>einen Zug</b></div>' +
     '</div>';
   showEl(lastRoundEl, true);
   lastRoundEl.classList.remove('is-on');
@@ -546,7 +532,7 @@ function renderLobby(v: GameView, newEvents: GameEvent[]): void {
           '<span class="seat-num">' + String(slot + 1) + '</span>' +
           '<div class="roster-info">' +
           '<div class="roster-name">' + esc(p.name) + '</div>' +
-          '<div class="roster-state">' + (offline ? 'Offline' : 'Bereit') + '</div>' +
+          (offline ? '<div class="roster-state">Offline</div>' : '') +
           '</div>' +
           (isHost ? '<span class="roster-badge">' + iconSvg('crown') + 'Host</span>' : '') +
           '</div>';
@@ -556,19 +542,6 @@ function renderLobby(v: GameView, newEvents: GameEvent[]): void {
   }
 
   setText(rosterCount, String(v.players.length) + ' / 6');
-
-  const host = findPlayer(v, v.hostId);
-  let hint = '';
-  if (!host) {
-    hint = 'Wer zuerst beitritt, ist Host.';
-  } else if (v.players.length < 2) {
-    hint = host.name + ' ist Host. Es fehlt noch ein Spieler.';
-  } else if (!v.canStart) {
-    hint = host.connected ? 'Wartet auf Verbindung.' : 'Wartet auf ' + host.name + '.';
-  } else {
-    hint = host.name + ' startet am Handy.';
-  }
-  if (lobbyHint.textContent !== hint) lobbyHint.textContent = hint;
 }
 
 // ---------------------------------------------------------------------------
@@ -604,7 +577,7 @@ function buildSeat(p: PlayerView, layout: LayoutDef, dims: SeatDims, pos: { x: n
   }
 
   el.innerHTML =
-    '<div class="seat-head" style="height:' + String(layout.header) + 'px">' +
+    '<div class="seat-head" style="height:' + String(layout.header) + 'px;padding:0 ' + String(layout.pad) + 'px">' +
     '<div class="seat-who">' +
     '<span class="seat-host" hidden>Host</span>' +
     '<span class="seat-name"></span>' +
@@ -958,13 +931,13 @@ function syncPool(v: GameView, initial: boolean): void {
     centerKey = 'pending|' + pending.playerId + '|' + pending.source + '|' + pending.card.id;
     centerHtml =
       '<div class="pool-hold"><div class="card is-faceup">' + cardInnerHtml(pending.card) + '</div></div>' +
-      '<div class="pool-center-text"><b>' + esc(name) + '</b> ' + (pending.source === 'draw' ? 'zieht' : 'nimmt von der Ablage') + '</div>';
+      '<div class="pool-center-text"><b>' + esc(name) + '</b> ' + (pending.source === 'draw' ? 'zieht' : 'nimmt') + '</div>';
   } else if (ph) {
     const name = playerName(v, ph.playerId);
     centerKey = 'hilochoice|' + ph.playerId + '|' + ph.cells.join(',');
     centerHtml =
       '<div class="pool-hilo-badge">HiLo</div>' +
-      '<div class="pool-center-text"><b>' + esc(name) + '</b> wählt die Richtung</div>';
+      '<div class="pool-center-text"><b>' + esc(name) + '</b> wählt</div>';
   } else {
     let label = '';
     if (v.phase === 'reveal2') label = 'Startkarten';
@@ -1294,66 +1267,9 @@ function renderTopbar(v: GameView): void {
   }
 }
 
-function defaultStatus(v: GameView): string {
-  if (v.phase === 'lobby') return '';
-  if (v.phase === 'reveal2') return 'Startkarten aufdecken';
-  if (v.phase === 'playing') {
-    const cur = findPlayer(v, v.currentPlayerId);
-    if (!cur) return '';
-    if (v.pendingHilo) return cur.name + ' wählt die HiLo-Richtung';
-    if (!cur.connected) return cur.name + ' offline';
-    if (v.pending) {
-      if (v.pending.source === 'draw') return cur.name + ' zieht · ' + cardName(v.pending.card);
-      return cur.name + ' nimmt · ' + cardName(v.pending.card);
-    }
-    return cur.name + ' ist am Zug';
-  }
-  if (v.phase === 'roundEnd') return 'Runde ' + String(v.roundNumber) + ' gewertet';
-  return 'Spiel beendet';
-}
-
-function eventStatus(ev: GameEvent, v: GameView): string {
-  const name = ev.name || playerName(v, ev.playerId);
-  if (ev.type === 'join') return (name || 'Ein Spieler') + ' setzt sich';
-  if (ev.type === 'remove') return name + ' geht';
-  if (ev.type === 'disconnect') return name + ' offline';
-  if (ev.type === 'reconnect') return name + ' ist zurück';
-  if (ev.type === 'start' || ev.type === 'nextRound') return 'Runde ' + String(v.roundNumber) + ' · Startkarten aufdecken';
-  if (ev.type === 'newGame') return 'Neues Spiel · Startkarten aufdecken';
-  if (ev.type === 'initialReveal') return '';
-  if (ev.type === 'playStart') return name + ' beginnt';
-  if (ev.type === 'draw') return name + ' zieht';
-  if (ev.type === 'takeDiscard') return name + ' nimmt ' + (ev.card ? cardName(ev.card) : 'von der Ablage');
-  if (ev.type === 'swap') return name + ' tauscht';
-  if (ev.type === 'discardReveal') return name + ' deckt auf';
-  if (ev.type === 'hiloPending') return 'HiLo · ' + name + ' wählt die Richtung';
-  if (ev.type === 'hilo') {
-    const n = ev.cards ? ev.cards.length : (ev.cells ? ev.cells.length : 3);
-    return 'HiLo · ' + name + ' räumt ' + String(n) + ' ab';
-  }
-  if (ev.type === 'lastRound') return 'Letzte Runde · jeder hat noch einen Zug';
-  if (ev.type === 'roundEnd') return 'Runde ' + String(v.roundNumber) + ' gewertet';
-  if (ev.type === 'auto') return 'Offline-Zug für ' + name;
-  return '';
-}
-
-function renderStatusbar(v: GameView, newEvents: GameEvent[]): void {
-  let text = defaultStatus(v);
-  let i = 0;
-  for (i = 0; i < newEvents.length; i++) {
-    const st = eventStatus(newEvents[i], v);
-    if (st) text = st;
-  }
-  if (text !== statusSig) {
-    statusSig = text;
-    statusTextEl.textContent = text;
-  }
-
-  const host = findPlayer(v, v.hostId);
-  const hostName = host ? host.name : '';
+function renderStatusbar(v: GameView): void {
   const rightHtml =
-    '<span class="status-code">' + iconSvg('qr') + '<span>Code</span><b>' + esc(v.roomCode) + '</b></span>' +
-    (hostName ? '<span class="status-host">Host <b>' + esc(hostName) + '</b></span>' : '');
+    '<span class="status-code">' + iconSvg('qr') + '<span>Code</span><b>' + esc(v.roomCode) + '</b></span>';
   if (statusRight.innerHTML !== rightHtml) statusRight.innerHTML = rightHtml;
 }
 
@@ -1407,8 +1323,6 @@ function countNumber(el: HTMLElement | null, from: number, to: number, ms: numbe
 
 function buildRoundResultHtml(v: GameView): string {
   const res = v.roundResult as RoundResult;
-  const ender = findPlayer(v, res.enderId);
-  const host = findPlayer(v, v.hostId);
   let rows = '';
   let i = 0;
   for (i = 0; i < res.results.length; i++) {
@@ -1446,13 +1360,10 @@ function buildRoundResultHtml(v: GameView): string {
   return (
     '<div class="result-modal is-round">' +
     '<div class="result-head"><div>' +
-    '<div class="result-kicker">Rundenwertung</div>' +
+    '<div class="result-kicker">Wertung</div>' +
     '<h2 class="result-title">Runde ' + String(res.roundNumber) + '</h2>' +
-    '</div><div class="result-ender-note">' +
-    (ender ? esc(ender.name) + ' hat die Runde beendet' : '') +
     '</div></div>' +
     '<div class="score-rows">' + rows + '</div>' +
-    '<div class="result-foot"><span class="result-foot-dot"></span><b>' + esc(host ? host.name : 'Host') + '</b> startet die nächste Runde</div>' +
     '</div>'
   );
 }
@@ -1510,16 +1421,12 @@ function buildGameOverHtml(v: GameView): string {
   }
 
   const historyTitle = v.history.length > maxCols ? 'Letzte 10 Runden' : 'Runden';
-  const host = findPlayer(v, v.hostId);
-  const firstWinner = findPlayer(v, res.championIds[0]);
-  const winTotal = firstWinner ? String(firstWinner.total) : '';
 
   return (
     '<div class="result-modal is-gameover">' +
     '<div class="result-head"><div>' +
-    '<div class="result-kicker">Spiel beendet</div>' +
+    '<div class="result-kicker">Spielende</div>' +
     '<h2 class="result-title">' + iconSvg('crown') + '<span>' + title + '</span></h2>' +
-    '<div class="go-sub">' + (res.championIds.length > 1 ? 'Gleichstand an der Spitze' : 'mit ' + esc(winTotal) + ' Punkten') + '</div>' +
     '</div></div>' +
     '<div class="gameover-cols">' +
     '<div class="standings">' + standings + '</div>' +
@@ -1528,7 +1435,6 @@ function buildGameOverHtml(v: GameView): string {
     '<div class="history-scroll"><table class="history-table"><thead>' + head + '</thead><tbody>' + body + '</tbody></table></div>' +
     '</div>' +
     '</div>' +
-    '<div class="result-foot"><span class="result-foot-dot"></span><b>' + esc(host ? host.name : 'Host') + '</b> startet ein neues Spiel</div>' +
     '</div>'
   );
 }
@@ -1630,19 +1536,12 @@ function showResultOverlay(v: GameView): void {
     if (modal) modal.classList.add('is-anim');
   }
   if (v.phase === 'gameOver') {
-    const res = v.roundResult as RoundResult;
-    const names: string[] = [];
-    let i = 0;
-    for (i = 0; i < res.championIds.length; i++) names.push(playerName(v, res.championIds[i]));
-    const speech = joinNames(names) + (res.championIds.length > 1 ? ' gewinnen das Spiel!' : ' gewinnt das Spiel!');
     playSfx('win');
-    say(res.championIds.length > 1 ? 'tie' : 'win', { speech: speech, priority: 3 });
   } else {
     playSfx('roundEnd');
-    say('roundend', { priority: 2 });
   }
   animateResultOverlay();
-  renderStatusbar(v, []);
+  renderStatusbar(v);
 }
 
 function clearResultTimer(): void {
@@ -1697,7 +1596,7 @@ function renderConnectOverlay(): void {
   const peerState = info ? info.peerjs : 'connecting';
   const relayText = linkStateText(relayState, info ? info.relayError : '', info ? info.relayAttempt : 0);
   const peerText = linkStateText(peerState, info ? info.peerjsError : '', info ? info.peerjsAttempt : 0);
-  let sub = 'Verbindung wird aufgebaut.';
+  let sub = '';
   if (relayState === 'lost' && peerState === 'lost') sub = 'Keine Verbindung. Neuer Versuch läuft automatisch.';
   else if (relayState === 'lost' && peerState === 'connecting') sub = 'Relay nicht erreichbar. Direktverbindung läuft.';
   else if (peerState === 'lost' && relayState === 'connecting') sub = 'Direktverbindung nicht verfügbar. Relay läuft.';
@@ -1709,7 +1608,7 @@ function renderConnectOverlay(): void {
     '<div class="connect-link" data-state="' + relayState + '"><span class="connect-dot"></span><span class="connect-name">Relay</span><span class="connect-state">' + esc(relayText) + '</span></div>' +
     '<div class="connect-link" data-state="' + peerState + '"><span class="connect-dot"></span><span class="connect-name">Direkt</span><span class="connect-state">' + esc(peerText) + '</span></div>' +
     '</div>' +
-    '<p class="connect-sub">' + esc(sub) + '</p>' +
+    (sub ? '<p class="connect-sub">' + esc(sub) + '</p>' : '') +
     '</div>';
 }
 
@@ -1741,10 +1640,8 @@ function processEventEffects(v: GameView, newEvents: GameEvent[], isLobby: boole
     const name = ev.name || playerName(v, ev.playerId);
     if (ev.type === 'start' || ev.type === 'nextRound' || ev.type === 'newGame') {
       if (!isLobby) {
-        showBanner('Runde ' + String(v.roundNumber), 'Startkarten aufdecken', 2400);
+        showBanner('Runde ' + String(v.roundNumber), undefined, 2000);
         playSfx('deal');
-        const key: NarratorKey = ev.type === 'start' ? 'start' : (ev.type === 'newGame' ? 'newgame' : 'round');
-        say(key, { priority: 2 });
       }
     } else if (ev.type === 'playStart') {
       showBanner(name + ' beginnt', undefined, 2000);
@@ -1761,30 +1658,22 @@ function processEventEffects(v: GameView, newEvents: GameEvent[], isLobby: boole
       playSfx('place');
       playSfx('flip');
     } else if (ev.type === 'hiloPending') {
-      showBanner('HiLo', name + ' wählt die Richtung', 5200);
+      showBanner('HiLo', name + ' wählt', 5200);
       playSfx('hiloChoice');
-      say('hilochoice', { priority: 2 });
     } else if (ev.type === 'hilo') {
       const pid = ev.playerId || '';
       if (!ev.final && !hiloAnnounced[pid]) {
         hiloAnnounced[pid] = true;
         const n = ev.cards ? ev.cards.length : (ev.cells ? ev.cells.length : 3);
-        const slide = ev.direction === 'left' ? 'seitlich geschoben' : 'nach oben geschoben';
-        showBanner('HiLo', name + ' räumt ' + String(n) + ' Karten ab · ' + slide, 2800);
+        showBanner('HiLo', name + ' räumt ' + String(n) + ' ab', 2800);
         playSfx('hilo');
-        say('hilo', { name: name, speech: name + ' hat ein HiLo! Drei gleiche Farben!', priority: 2 });
       }
     } else if (ev.type === 'lastRound') {
       const lrName = name || 'Ein Spieler';
       showLastRound(lrName);
       playSfx('lastRound');
-      say('lastround', {
-        name: lrName,
-        speech: lrName + ' hat die letzte Karte aufgedeckt. Jeder hat noch einen Zug!',
-        priority: 3,
-      });
     } else if (ev.type === 'auto') {
-      showBanner('Offline-Zug', 'Für ' + name, 2000);
+      showBanner('Offline-Zug', name, 2000);
       playSfx('warn');
     } else if (ev.type === 'disconnect') {
       playSfx('warn');
@@ -1848,7 +1737,7 @@ function applyView(next: GameView): void {
     syncResultOverlay(next);
   }
   renderTopbar(next);
-  renderStatusbar(next, newEvents);
+  renderStatusbar(next);
   processEventEffects(next, newEvents, isLobby);
   updateConnectOverlay();
   renderDebug();
@@ -1898,10 +1787,9 @@ function renderDebug(): void {
     host: host,
     cardHtml: cardHtml,
     sfx: sfx,
-    narrator: narrator,
     previewLastRound: function (name: string) { showLastRound(name || 'Anna'); },
     getAudioState: function () {
-      return { soundOn: soundOn, unlocked: audioUnlocked, sfxUnlocked: sfx.isUnlocked(), narratorBlocked: narrator.isBlocked() };
+      return { soundOn: soundOn, unlocked: audioUnlocked, sfxUnlocked: sfx.isUnlocked() };
     },
   };
 }
@@ -1922,10 +1810,8 @@ function wireEvents(): void {
     soundOn = !soundOn;
     saveSoundSetting();
     sfx.setEnabled(soundOn);
-    narrator.setEnabled(soundOn);
     updateSoundButton();
-    if (!soundOn) narrator.stop();
-    else playSfx('click');
+    if (soundOn) playSfx('click');
   });
 
   fsBtn.addEventListener('click', function () {

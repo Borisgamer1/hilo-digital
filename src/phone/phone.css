@@ -617,6 +617,11 @@ button:focus-visible {
 .table-pile.is-actionable .pile-label {
   color: var(--text);
 }
+.table-pile.is-actionable .pile-visual {
+  outline: 2px solid rgba(226, 178, 87, 0.5);
+  outline-offset: 4px;
+  border-radius: 7px;
+}
 .pile-sub {
   margin-top: 1px;
   height: 16px;
@@ -1913,15 +1918,20 @@ button:focus-visible {
   font-size: 12px;
   font-weight: 600;
 }
-.lobby-bot {
+.lobby-actions {
   margin-top: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: none;
+}
+.lobby-bot {
   width: 100%;
   min-height: 44px;
   font-size: 14.5px;
   flex: none;
 }
 .lobby-start {
-  margin-top: 8px;
   width: 100%;
   min-height: 52px;
   font-size: 16.5px;
@@ -2054,7 +2064,7 @@ button:focus-visible {
   .game-screen {
     display: grid;
     grid-template-columns: minmax(0, 1fr) minmax(300px, 44%);
-    grid-template-rows: auto auto auto auto 1fr;
+    grid-template-rows: auto auto auto 1fr auto;
     grid-template-areas:
       "header header"
       "board  self"
@@ -2120,6 +2130,7 @@ button:focus-visible {
   }
   .table-strip {
     grid-area: table;
+    align-self: center;
     height: 174px;
     grid-template-columns: minmax(0, 1fr) 112px minmax(0, 1fr);
   }
@@ -2239,9 +2250,19 @@ button:focus-visible {
   .lobby-row {
     min-height: 52px;
   }
+  .lobby-actions {
+    flex-direction: row;
+    justify-content: flex-end;
+    align-items: center;
+    gap: 10px;
+  }
+  .lobby-bot {
+    width: auto;
+    min-width: 140px;
+  }
   .lobby-start {
-    max-width: 360px;
-    align-self: flex-end;
+    width: auto;
+    min-width: 220px;
   }
   .reconnect-card {
     max-width: 420px;
@@ -2527,9 +2548,20 @@ button:focus-visible {
   .lobby-note {
     display: none;
   }
+  .lobby-actions {
+    flex-direction: row;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+  .lobby-bot {
+    width: auto;
+    min-height: 36px;
+    padding: 0 12px;
+  }
   .lobby-start {
+    width: auto;
     min-height: 38px;
-    margin-top: 6px;
+    padding: 0 14px;
     font-size: 14px;
   }
   .lobby-state {

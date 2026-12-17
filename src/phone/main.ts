@@ -1760,8 +1760,10 @@ function renderLobbyPanel(): void {
   html += '<div class="lobby-list">' + rows + '</div>';
   if (meHost) {
     const full = view.players.length >= 6;
+    html += '<div class="lobby-actions">';
     html += '<button type="button" class="btn btn-secondary lobby-bot" data-host-cmd="addBot"' + (full ? ' disabled' : '') + '>+ Bot</button>';
     html += '<button type="button" class="btn btn-primary lobby-start" data-host-cmd="start"' + (view.canStart ? '' : ' disabled') + '>' + iconSvg('arrowRight') + '<span>Spiel starten</span></button>';
+    html += '</div>';
   }
   html += '</div>';
   lobbyPanel.innerHTML = html;
@@ -2092,14 +2094,14 @@ function renderDock(): void {
     }
 
     if (!view.pending) {
-      setDock('turn', '<div class="dock-head"><div class="dock-title">Dein Zug</div><div class="dock-text">Stapel oder Ablage antippen</div></div>');
+      setDock('turn', '<div class="dock-head"><div class="dock-title">Karte nehmen</div><div class="dock-text">Stapel oder Ablage antippen</div></div>');
       return;
     }
 
     const heldName = view.pending.card ? cardName(view.pending.card) : 'Karte';
     if (view.pending.source === 'discard') {
       setDock('swap',
-        '<div class="dock-head"><div class="dock-title">Tauschen</div><div class="dock-text">' + esc(heldName) + ' gegen eine Karte tauschen</div></div>');
+        '<div class="dock-head"><div class="dock-title">Tauschen</div><div class="dock-text">' + esc(heldName) + ' · Feld antippen</div></div>');
       return;
     }
 
