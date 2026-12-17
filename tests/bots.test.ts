@@ -77,7 +77,7 @@ function playMixedRound(state: GameState, humanId: string, rng: () => number, ma
     }
     expect(state.currentPlayerId).toBe(humanId);
     if (state.pendingHilo) {
-      const res = applyAction(state, { type: 'resolveHilo', playerId: humanId, direction: 'up' }, rng);
+      const res = applyAction(state, { type: 'resolveHilo', playerId: humanId, direction: 'vertical' }, rng);
       expect(res.ok).toBe(true);
       continue;
     }
@@ -303,11 +303,12 @@ describe('bots play complete rounds and games', () => {
     );
     giveTurn(state, 'p1');
     state.pending = { playerId: 'p1', source: 'discard', card: c('red', 5) };
+    const before = state.players[0].grid.filter(function (card) { return !!card; }).length;
     const swap = applyAction(state, { type: 'swap', playerId: 'p1', index: 8 }, rng);
     expect(swap.ok).toBe(true);
     expect(state.pendingHilo).toBeTruthy();
+    expect(state.players[0].grid.filter(function (card) { return !!card; }).length).toBe(before - 3);
     expect(nextBotDecision(state)).toEqual({ playerId: 'p1', kind: 'hilo' });
-    const before = state.players[0].grid.filter(function (card) { return !!card; }).length;
     expectOk(applyBotStep(state, rng));
     expect(state.pendingHilo).toBeNull();
     expect(state.currentPlayerId).not.toBe('p1');

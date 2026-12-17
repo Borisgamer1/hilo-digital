@@ -239,6 +239,77 @@ async function main() {
     await shot(two.tv, 'visual-tv-after-hilo.png');
     await shot(starterPhone, 'visual-phone-after-hilo.png');
 
+    // Diagonal HILO: the three cards vanish first, then the phone chooses
+    // horizontal (Waagrecht) with a hold preview before the field slides.
+    const vDiag = await two.tv.evaluate(() => window.__HILO_TV__.getView());
+    const diagId = vDiag.currentPlayerId;
+    const diagPhone = two.phones[vDiag.players.findIndex((p) => p.id === diagId)];
+    await diagPhone.waitForSelector('[data-pile="discard"]:not([disabled])', { timeout: 20000 });
+    await two.tv.evaluate(() => {
+      const s = window.__HILO_TV__.host.getState();
+      const p = s.players.filter((x) => x.id === s.currentPlayerId)[0];
+      p.grid[0] = { id: 'vis-d0', color: 'red', value: 1 };
+      p.revealed[0] = true;
+      p.grid[4] = { id: 'vis-d4', color: 'red', value: 2 };
+      p.revealed[4] = true;
+      p.grid[8] = { id: 'vis-d8', color: 'blue', value: 3 };
+      p.revealed[8] = true;
+      if (!s.discardPile.length) s.discardPile.push({ id: 'vis-dd', color: 'red', value: 5 });
+      else s.discardPile[s.discardPile.length - 1] = { id: 'vis-dd', color: 'red', value: 5 };
+    });
+    await diagPhone.click('[data-pile="discard"]');
+    await diagPhone.waitForFunction(
+      () => {
+        const h = window.__HILO_PHONE__;
+        const pv = h.getView();
+        return !!(pv && pv.pending && pv.pending.playerId === pv.selfId);
+      },
+      null,
+      { timeout: 20000 }
+    );
+    await diagPhone.click('.cell[data-cell="8"]');
+    await two.tv.waitForFunction(
+      () => {
+        const v = window.__HILO_TV__.getView();
+        return !!(v && v.pendingHilo && v.pendingHilo.cells.length === 3);
+      },
+      null,
+      { timeout: 20000 }
+    );
+    await diagPhone.waitForTimeout(180);
+    await shot(diagPhone, 'visual-phone-hilo-removing.png');
+    await shot(two.tv, 'visual-tv-hilo-dissolve.png');
+    await diagPhone.waitForSelector('[data-dock="hilo-horizontal"]', { timeout: 10000 });
+    await diagPhone.waitForSelector('[data-dock="hilo-vertical"]', { timeout: 10000 });
+    await diagPhone.waitForTimeout(180);
+    await shot(two.tv, 'visual-tv-hilo-choice.png');
+    await shot(diagPhone, 'visual-phone-hilo-choice.png');
+    const dBox = await diagPhone.locator('[data-dock="hilo-horizontal"]').boundingBox();
+    if (dBox) {
+      await diagPhone.mouse.move(dBox.x + dBox.width / 2, dBox.y + dBox.height / 2);
+      await diagPhone.mouse.down();
+      await diagPhone.waitForFunction(() => window.__HILO_PHONE__.getHiloPreviewDir() === 'horizontal', null, { timeout: 5000 });
+      await diagPhone.waitForTimeout(210);
+      await shot(diagPhone, 'visual-phone-hilo-preview.png');
+      await diagPhone.mouse.up();
+    } else {
+      await diagPhone.click('[data-dock="hilo-horizontal"]');
+    }
+    await two.tv.waitForFunction(
+      (prevId) => {
+        const v = window.__HILO_TV__.getView();
+        if (!v) return false;
+        return !v.pendingHilo && (v.phase !== 'playing' || v.currentPlayerId !== prevId);
+      },
+      diagId,
+      { timeout: 30000 }
+    );
+    await two.tv.waitForTimeout(230);
+    await shot(two.tv, 'visual-tv-hilo-slide-diag.png');
+    await two.tv.waitForTimeout(1400);
+    await shot(two.tv, 'visual-tv-after-hilo-diag.png');
+    await shot(diagPhone, 'visual-phone-after-hilo-diag.png');
+
     // Next player draws: phone view with a pending card.
     const v2b = await two.tv.evaluate(() => window.__HILO_TV__.getView());
     const nextPhone = two.phones[v2b.players.findIndex((p) => p.id === v2b.currentPlayerId)];
@@ -255,6 +326,7 @@ async function main() {
     );
     await nextPhone.waitForTimeout(170);
     await shot(nextPhone, 'visual-phone-draw-flight.png');
+    await shot(two.tv, 'visual-tv-draw-flight.png');
     await nextPhone.waitForTimeout(700);
     await shot(nextPhone, 'visual-phone-draw.png');
     await nextPhone.click('[data-dock="mode-discard"]');
@@ -268,6 +340,7 @@ async function main() {
     await nextPhone.click('.cell[data-cell="' + hiddenIdx + '"]');
     await nextPhone.waitForTimeout(190);
     await shot(nextPhone, 'visual-phone-discard-flight.png');
+    await shot(two.tv, 'visual-tv-discard-flight.png');
     await nextPhone.waitForTimeout(950);
     await shot(nextPhone, 'visual-phone-after-discard.png');
     await closeRoom(two);

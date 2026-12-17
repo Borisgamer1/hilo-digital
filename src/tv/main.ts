@@ -882,8 +882,13 @@ function syncSeat(p: PlayerView, refs: SeatRefs, v: GameView, initial: boolean, 
   let i = 0;
   for (i = 0; i < 9; i++) {
     const hi = !!hiloCells && hiloCells.indexOf(i) >= 0;
-    if (hi) refs.cells[i].root.classList.add('is-hilo-line');
-    else refs.cells[i].root.classList.remove('is-hilo-line');
+    if (hi) {
+      refs.cells[i].root.classList.add('is-hilo-line');
+      refs.cells[i].root.classList.add('is-hilo-cleared');
+    } else {
+      refs.cells[i].root.classList.remove('is-hilo-line');
+      refs.cells[i].root.classList.remove('is-hilo-cleared');
+    }
     syncCell(refs.cells[i], p.grid[i], initial, timings ? timings[i] : undefined, suppressSwap);
   }
 }
@@ -971,7 +976,11 @@ function syncPool(v: GameView, initial: boolean): void {
       const to = cardEl ? rectInGame(cardEl) : null;
       poolRefs.pendingCardRect = to || oldPendingRect;
       if (cardEl && from && to && !initial) {
-        animateFlight(cardEl, from, to, { duration: 780, arc: -96, rot: pending.source === 'discard' ? 7 : -9 });
+        // The card visibly visits the acting player's field before it floats
+        // above the table, so everyone sees who drew or took it.
+        const pSeat = seatEls[pending.playerId];
+        const via = pSeat && pSeat.cells[4] ? rectInGame(pSeat.cells[4].root) : null;
+        animateFlight(cardEl, from, to, { duration: via ? 960 : 780, arc: -92, rot: pending.source === 'discard' ? 7 : -9, via: via });
       }
       if (!initial) pulsePile(pending.source === 'discard' ? discardPile : drawPile, 'is-pulled', 860, 0);
     } else {
@@ -1047,7 +1056,7 @@ function rectInGame(el: HTMLElement | null): RectBox | null {
   };
 }
 
-function animateFlight(el: HTMLElement, from: RectBox, to: RectBox, opts: { duration?: number; delay?: number; arc?: number; rot?: number; fill?: string }): void {
+function animateFlight(el: HTMLElement, from: RectBox, to: RectBox, opts: { duration?: number; delay?: number; arc?: number; rot?: number; fill?: string; via?: RectBox | null }): void {
   if (!motionOk() || !el || !(el as any).animate) return;
   const dx = from.x + from.w / 2 - (to.x + to.w / 2);
   const dy = from.y + from.h / 2 - (to.y + to.h / 2);
@@ -1055,11 +1064,25 @@ function animateFlight(el: HTMLElement, from: RectBox, to: RectBox, opts: { dura
   const rot = opts.rot || 0;
   const startScale = Math.max(0.35, Math.min(2.1, from.w / Math.max(to.w, 1)));
   const midScale = startScale + (1 - startScale) * 0.55 + 0.045;
-  const kf = [
-    { transform: 'translate(' + dx + 'px,' + dy + 'px) rotate(' + rot + 'deg) scale(' + startScale.toFixed(3) + ')', opacity: 0.86 },
-    { transform: 'translate(' + (dx * 0.46) + 'px,' + (dy * 0.46 + arc) + 'px) rotate(' + (rot * 0.42) + 'deg) scale(' + midScale.toFixed(3) + ')', opacity: 1, offset: 0.52 },
-    { transform: 'translate(0px,0px) rotate(0deg) scale(1)', opacity: 1 },
-  ];
+  let kf: any[];
+  if (opts.via) {
+    // Detour over the acting player's field: draw pile -> player -> held spot.
+    const vx = opts.via.x + opts.via.w / 2 - (to.x + to.w / 2);
+    const vy = opts.via.y + opts.via.h / 2 - (to.y + to.h / 2);
+    kf = [
+      { transform: 'translate(' + dx + 'px,' + dy + 'px) rotate(' + rot + 'deg) scale(' + startScale.toFixed(3) + ')', opacity: 0.86 },
+      { transform: 'translate(' + (dx * 0.5 + vx * 0.5) + 'px,' + ((dy + vy) * 0.5 + arc * 0.55) + 'px) rotate(' + (rot * 0.68) + 'deg) scale(' + midScale.toFixed(3) + ')', opacity: 1, offset: 0.28 },
+      { transform: 'translate(' + vx + 'px,' + vy + 'px) rotate(' + (rot * 0.25) + 'deg) scale(1.06)', opacity: 1, offset: 0.52 },
+      { transform: 'translate(' + (vx * 0.42) + 'px,' + (vy * 0.42 + arc * 0.5) + 'px) rotate(' + (-rot * 0.3) + 'deg) scale(1.04)', opacity: 1, offset: 0.78 },
+      { transform: 'translate(0px,0px) rotate(0deg) scale(1)', opacity: 1 },
+    ];
+  } else {
+    kf = [
+      { transform: 'translate(' + dx + 'px,' + dy + 'px) rotate(' + rot + 'deg) scale(' + startScale.toFixed(3) + ')', opacity: 0.86 },
+      { transform: 'translate(' + (dx * 0.46) + 'px,' + (dy * 0.46 + arc) + 'px) rotate(' + (rot * 0.42) + 'deg) scale(' + midScale.toFixed(3) + ')', opacity: 1, offset: 0.52 },
+      { transform: 'translate(0px,0px) rotate(0deg) scale(1)', opacity: 1 },
+    ];
+  }
   const anim = (el as any).animate(kf, {
     duration: opts.duration || 700,
     delay: opts.delay || 0,
@@ -1146,7 +1169,179 @@ function pulsePile(pileEl: HTMLElement, cls: string, ms: number, delayMs?: numbe
   }, ms + delay + 90);
 }
 
-function runActionAnimations(events: GameEvent[]): void {
+interface TvRectMap {
+  [pid: string]: (RectBox | null)[];
+}
+
+/** Cell rectangles captured before the DOM is synced, so leaving cards can be animated. */
+function captureSeatRects(): TvRectMap {
+  const out: TvRectMap = {};
+  let pid = '';
+  for (pid in seatEls) {
+    if (!Object.prototype.hasOwnProperty.call(seatEls, pid)) continue;
+    const refs = seatEls[pid];
+    const arr: (RectBox | null)[] = [];
+    let i = 0;
+    for (i = 0; i < 9; i++) arr.push(refs.cells[i] ? rectInGame(refs.cells[i].root) : null);
+    out[pid] = arr;
+  }
+  return out;
+}
+
+function gridRectOf(refs: SeatRefs): RectBox | null {
+  const a = refs.cells[0] ? rectInGame(refs.cells[0].root) : null;
+  const b = refs.cells[8] ? rectInGame(refs.cells[8].root) : null;
+  if (!a || !b) return rectInGame(refs.root);
+  return { x: a.x, y: a.y, w: b.x + b.w - a.x, h: b.y + b.h - a.y };
+}
+
+function finishFx(el: HTMLElement, anim: any, fallbackMs: number): void {
+  const done = function (): void {
+    if (el.parentNode) el.parentNode.removeChild(el);
+  };
+  if (anim && anim.finished && anim.finished.then) anim.finished.then(done, done);
+  else setTimeout(done, fallbackMs);
+}
+
+/** Expanding light frame around a card, cell or the whole field. */
+function spawnRing(rect: RectBox | null, cls: string, delay: number, pad?: number): void {
+  if (!motionOk() || !rect || !(fxLayer as any).animate) return;
+  const p = pad !== undefined ? pad : 7;
+  const el = document.createElement('div');
+  el.className = 'fx-ring ' + cls;
+  el.style.left = String(rect.x - p) + 'px';
+  el.style.top = String(rect.y - p) + 'px';
+  el.style.width = String(rect.w + p * 2) + 'px';
+  el.style.height = String(rect.h + p * 2) + 'px';
+  fxLayer.appendChild(el);
+  const anim = (el as any).animate(
+    [
+      { transform: 'scale(0.84)', opacity: 0 },
+      { transform: 'scale(1)', opacity: 1, offset: 0.28 },
+      { transform: 'scale(1.13)', opacity: 0 },
+    ],
+    { duration: 680, delay: delay, easing: 'ease-out', fill: 'forwards' }
+  );
+  finishFx(el, anim, delay + 780);
+}
+
+/** Small light chevrons travelling from one card/pile to another. */
+function spawnTrail(from: RectBox | null, to: RectBox | null, delay: number, cls?: string): void {
+  if (!motionOk() || !(fxLayer as any).animate || !from || !to) return;
+  const fx = from.x + from.w / 2;
+  const fy = from.y + from.h / 2;
+  const tx = to.x + to.w / 2;
+  const ty = to.y + to.h / 2;
+  const dx = tx - fx;
+  const dy = ty - fy;
+  if (Math.abs(dx) + Math.abs(dy) < 40) return;
+  const ang = Math.atan2(dy, dx) * 180 / Math.PI;
+  let i = 0;
+  for (i = 0; i < 3; i++) {
+    const t = 0.2 + i * 0.2;
+    const sx = fx + dx * t;
+    const sy = fy + dy * t;
+    const ex = sx + dx * 0.12;
+    const ey = sy + dy * 0.12;
+    const el = document.createElement('div');
+    el.className = 'fx-chev ' + (cls || '');
+    fxLayer.appendChild(el);
+    const d = delay + i * 70;
+    const anim = (el as any).animate(
+      [
+        { transform: 'translate(' + sx + 'px,' + sy + 'px) rotate(' + (ang + 45) + 'deg) scale(0.65)', opacity: 0 },
+        { transform: 'translate(' + (sx + (ex - sx) * 0.5) + 'px,' + (sy + (ey - sy) * 0.5) + 'px) rotate(' + (ang + 45) + 'deg) scale(1)', opacity: 1, offset: 0.45 },
+        { transform: 'translate(' + ex + 'px,' + ey + 'px) rotate(' + (ang + 45) + 'deg) scale(1.06)', opacity: 0 },
+      ],
+      { duration: 420, delay: d, easing: 'ease-out', fill: 'forwards' }
+    );
+    finishFx(el, anim, d + 500);
+  }
+}
+
+/** Coloured light beam connecting the three cards of a completed line. */
+function spawnBeam(a: RectBox | null, b: RectBox | null, delay: number): void {
+  if (!motionOk() || !(fxLayer as any).animate || !a || !b) return;
+  const ax = a.x + a.w / 2;
+  const ay = a.y + a.h / 2;
+  const bx = b.x + b.w / 2;
+  const by = b.y + b.h / 2;
+  const dx = bx - ax;
+  const dy = by - ay;
+  const len = Math.sqrt(dx * dx + dy * dy);
+  if (len < 20) return;
+  const ang = Math.atan2(dy, dx) * 180 / Math.PI;
+  const bar = document.createElement('div');
+  bar.className = 'fx-beam';
+  bar.style.width = String(len) + 'px';
+  fxLayer.appendChild(bar);
+  const base = 'translate(' + ax + 'px,' + ay + 'px) rotate(' + ang + 'deg)';
+  const anim = (bar as any).animate(
+    [
+      { transform: base + ' scaleX(0)', opacity: 0 },
+      { transform: base + ' scaleX(1)', opacity: 1, offset: 0.34 },
+      { transform: base + ' scaleX(1)', opacity: 0.85, offset: 0.64 },
+      { transform: base + ' scaleX(1.04)', opacity: 0 },
+    ],
+    { duration: 820, delay: delay, easing: 'ease-out', fill: 'forwards' }
+  );
+  finishFx(bar, anim, delay + 920);
+}
+
+/** Light band sweeping across a field in the chosen slide direction. */
+function spawnSweep(rect: RectBox | null, direction: HiloDirection, delay: number): void {
+  if (!motionOk() || !(fxLayer as any).animate || !rect) return;
+  const el = document.createElement('div');
+  const horizontal = direction === 'horizontal';
+  el.className = 'fx-sweep ' + (horizontal ? 'is-horizontal' : 'is-vertical');
+  el.style.left = String(rect.x) + 'px';
+  el.style.top = String(rect.y) + 'px';
+  el.style.width = String(horizontal ? Math.max(120, rect.w * 0.42) : rect.w) + 'px';
+  el.style.height = String(horizontal ? rect.h : Math.max(100, rect.h * 0.42)) + 'px';
+  fxLayer.appendChild(el);
+  const start = horizontal ? 'translateX(' + String(-rect.w * 0.55) + 'px)' : 'translateY(' + String(-rect.h * 0.55) + 'px)';
+  const zero = horizontal ? 'translateX(0px)' : 'translateY(0px)';
+  const end = horizontal ? 'translateX(' + String(rect.w * 0.95) + 'px)' : 'translateY(' + String(rect.h * 0.95) + 'px)';
+  const anim = (el as any).animate(
+    [
+      { transform: start, opacity: 0 },
+      { transform: zero, opacity: 1, offset: 0.38 },
+      { transform: end, opacity: 0.8, offset: 0.72 },
+      { transform: end, opacity: 0 },
+    ],
+    { duration: 620, delay: delay + 60, easing: 'ease-out', fill: 'forwards' }
+  );
+  finishFx(el, anim, delay + 760);
+}
+
+/** Card lifts, glows and dissolves in place when a diagonal HILO line is cleared. */
+function spawnDissolve(card: Card | null, from: RectBox | null, delay: number, idx: number): void {
+  if (!motionOk() || !(fxLayer as any).animate || !from) return;
+  const wrap = document.createElement('div');
+  wrap.className = 'fx-card fx-dissolve';
+  wrap.style.width = String(from.w) + 'px';
+  wrap.style.height = String(from.h) + 'px';
+  wrap.style.fontSize = String(from.w / 10) + 'px';
+  wrap.innerHTML = '<div class="card' + (card ? ' is-faceup' : '') + '">' + cardInnerHtml(card) + '</div>';
+  fxLayer.appendChild(wrap);
+  const rot = idx % 2 === 0 ? 5 : -5;
+  const anim = (wrap as any).animate(
+    [
+      { transform: 'translate(' + from.x + 'px,' + from.y + 'px) rotate(0deg) scale(1)', opacity: 1 },
+      { transform: 'translate(' + from.x + 'px,' + (from.y - from.h * 0.2) + 'px) rotate(' + rot + 'deg) scale(1.07)', opacity: 1, offset: 0.36 },
+      { transform: 'translate(' + (from.x + from.w * 0.08) + 'px,' + (from.y - from.h * 0.26) + 'px) rotate(' + (rot * 1.8) + 'deg) scale(0.5)', opacity: 0 },
+    ],
+    { duration: 600, delay: delay, easing: EASE, fill: 'both' }
+  );
+  finishFx(wrap, anim, delay + 720);
+}
+
+/** Frames and lights up a player's 3x3 field for the current action. */
+function pulseField(refs: SeatRefs, delay: number, cls?: string): void {
+  spawnRing(gridRectOf(refs), (cls || 'is-brass') + ' is-wide', delay, -5);
+}
+
+function runActionAnimations(events: GameEvent[], beforeRects: TvRectMap): void {
   if (!tableBuilt || !motionOk()) return;
   const hiloWaveDelays: { [pid: string]: number } = {};
   let i = 0;
@@ -1155,15 +1350,29 @@ function runActionAnimations(events: GameEvent[]): void {
     const pid = ev.playerId || '';
     const refs = seatEls[pid];
     if (!refs) continue;
+    const before = beforeRects[pid] || [];
+    const cellRect = function (idx: number): RectBox | null {
+      const old = before[idx];
+      if (old) return old;
+      return refs.cells[idx] ? rectInGame(refs.cells[idx].root) : null;
+    };
 
     if (ev.type === 'swap' && ev.cells && ev.cells.length > 0) {
-      const cellRef = refs.cells[ev.cells[0]];
-      const cardEl = cellRef ? cellRef.cardEl : null;
+      const idx0 = ev.cells[0];
+      const cellRef = refs.cells[idx0];
+      const destEl = cellRef ? cellRef.cardEl : null;
+      // Only animate the cell when the swapped-in card is still there: a HILO
+      // in the same update already removed or moved it away.
+      const swappedIn = !!(destEl && ev.card && destEl.getAttribute('data-card-id') === ev.card.id);
+      const cardEl = swappedIn ? destEl : null;
+      const cellCleared = !!(ev.card && !swappedIn);
       const from = poolRefs && poolRefs.pendingCardRect ? poolRefs.pendingCardRect : rectInGame(poolCenter);
       const to = cardEl ? rectInGame(cardEl) : null;
+      pulseField(refs, 0);
       if (cardEl && from && to) {
         cardEl.classList.remove('is-swapping');
         animateFlight(cardEl, from, to, { duration: 740, arc: -88, rot: -9 });
+        spawnTrail(from, to, 40);
         const inner = cardEl.querySelector('.card-inner') as HTMLElement | null;
         if (inner && (inner as any).animate) {
           (inner as any).animate(
@@ -1172,10 +1381,15 @@ function runActionAnimations(events: GameEvent[]): void {
           );
         }
       }
+      const targetRect = to || cellRect(idx0);
+      if (targetRect) spawnRing(targetRect, 'is-brass', cellCleared ? 340 : 520);
       if (ev.replaced && poolRefs) {
-        const fromCell = cellRef ? rectInGame(cellRef.root) : null;
+        const fromCell = cellRect(idx0);
         const toDiscard = rectInGame(poolRefs.discardTop);
         if (fromCell && toDiscard) {
+          const ghostDelay = cellCleared ? 140 : 470;
+          spawnRing(fromCell, 'is-rose', 0);
+          spawnTrail(fromCell, toDiscard, cellCleared ? 120 : 360, 'is-rose');
           spawnGhost(ev.replaced, fromCell, toDiscard, {
             faceUp: true,
             flip: true,
@@ -1183,16 +1397,27 @@ function runActionAnimations(events: GameEvent[]): void {
             arc: -96,
             rot: -5,
             spin: 14,
-            delay: 470,
+            delay: ghostDelay,
           });
-          pulsePile(discardPile, 'is-landed', 560, 470 + 700);
+          pulsePile(discardPile, 'is-landed', 560, ghostDelay + 700);
         }
       }
     } else if (ev.type === 'discardReveal') {
+      pulseField(refs, 40, 'is-mint');
+      const idxR = ev.cells && ev.cells.length > 0 ? ev.cells[0] : -1;
+      const revCell = idxR >= 0 ? refs.cells[idxR] : null;
+      const revDest = revCell ? revCell.cardEl : null;
+      const revStillThere = !!(revDest && ev.card && revDest.getAttribute('data-card-id') === ev.card.id);
+      const revRect = revStillThere && revDest ? rectInGame(revDest) : (idxR >= 0 ? cellRect(idxR) : null);
+      if (revRect) {
+        spawnRing(revRect, 'is-mint', 80);
+        spawnRing(revRect, 'is-brass', 230);
+      }
       if (ev.card && poolRefs) {
         const from = poolRefs.pendingCardRect || rectInGame(poolCenter);
         const to = rectInGame(poolRefs.discardTop);
         if (from && to) {
+          spawnTrail(from, to, 80);
           spawnGhost(ev.card, from, to, {
             faceUp: true,
             flip: true,
@@ -1205,15 +1430,65 @@ function runActionAnimations(events: GameEvent[]): void {
           pulsePile(discardPile, 'is-landed', 560, 40 + 720);
         }
       }
-    } else if (ev.type === 'hilo' && ev.cells && ev.cells.length > 0) {
-      refs.root.classList.remove('is-hilo');
-      forceReflow(refs.root);
-      refs.root.classList.add('is-hilo');
-      (function (seatEl: HTMLElement) {
-        setTimeout(function () { seatEl.classList.remove('is-hilo'); }, 1900);
-      })(refs.root);
-      const to = poolRefs ? rectInGame(poolRefs.discardTop) : null;
+    } else if (ev.type === 'draw' || ev.type === 'takeDiscard') {
+      const src = poolRefs ? rectInGame(ev.type === 'draw' ? poolRefs.drawTop : poolRefs.discardTop) : null;
+      const center = refs.cells[4] ? rectInGame(refs.cells[4].root) : gridRectOf(refs);
+      pulseField(refs, 30, ev.type === 'draw' ? 'is-brass' : 'is-mint');
+      if (src && center) spawnTrail(src, center, 30, ev.type === 'draw' ? 'is-brass' : 'is-mint');
+    } else if (ev.type === 'initialReveal' && ev.cells && ev.cells.length > 0) {
+      pulseField(refs, 0, 'is-mint');
+      let k = 0;
+      for (k = 0; k < ev.cells.length; k++) {
+        const rK = cellRect(ev.cells[k]);
+        if (rK) {
+          spawnRing(rK, 'is-mint', 220 + k * 420);
+          spawnRing(rK, 'is-brass', 470 + k * 420);
+        }
+      }
+    } else if (ev.type === 'hiloPending' && ev.cells && ev.cells.length > 0) {
       const waveDelay = hiloWaveDelays[pid] || 0;
+      pulseField(refs, waveDelay);
+      const lines = ev.lines || [];
+      let l = 0;
+      for (l = 0; l < lines.length; l++) {
+        const line = lines[l];
+        if (line.length >= 3) spawnBeam(cellRect(line[0]), cellRect(line[2]), waveDelay + 30 + l * 80);
+      }
+      let k = 0;
+      for (k = 0; k < ev.cells.length; k++) {
+        const rK = cellRect(ev.cells[k]);
+        const card = ev.cards && ev.cards[k] ? ev.cards[k] : null;
+        if (!rK) continue;
+        spawnRing(rK, 'is-brass', waveDelay + 40 + k * 70);
+        spawnDissolve(card, rK, waveDelay + 60 + k * 90, k);
+      }
+      const toDiscardP = poolRefs ? rectInGame(poolRefs.discardTop) : null;
+      if (toDiscardP) pulsePile(discardPile, 'is-landed', 560, waveDelay + 280);
+      hiloWaveDelays[pid] = waveDelay + 640;
+    } else if (ev.type === 'hilo' && ev.cells && ev.cells.length > 0) {
+      const alreadyRemoved = !!ev.alreadyRemoved;
+      const waveDelay = hiloWaveDelays[pid] || 0;
+      const dir: HiloDirection = ev.direction === 'horizontal' ? 'horizontal' : 'vertical';
+      if (!alreadyRemoved) {
+        refs.root.classList.remove('is-hilo');
+        forceReflow(refs.root);
+        refs.root.classList.add('is-hilo');
+        (function (seatEl: HTMLElement) {
+          setTimeout(function () { seatEl.classList.remove('is-hilo'); }, 1900);
+        })(refs.root);
+      }
+      pulseField(refs, waveDelay);
+      const gridRect = gridRectOf(refs);
+      if (!alreadyRemoved) {
+        const lines = ev.lines || [];
+        let l = 0;
+        for (l = 0; l < lines.length; l++) {
+          const line = lines[l];
+          if (line.length >= 3) spawnBeam(cellRect(line[0]), cellRect(line[2]), waveDelay + 30 + l * 80);
+        }
+      }
+      // Light band sweeping across the field in the chosen slide direction.
+      spawnSweep(gridRect, dir, waveDelay + (alreadyRemoved ? 20 : 160));
       // Cards that stay slide together into their new cells (no gaps, no placeholders).
       if (ev.moves && ev.moves.length > 0) {
         let m = 0;
@@ -1226,8 +1501,12 @@ function runActionAnimations(events: GameEvent[]): void {
           const toRect = destCard ? rectInGame(destCard) : (toCell ? rectInGame(toCell.root) : null);
           if (!from || !toRect) continue;
           const up = mv.to < mv.from;
-          const delay = waveDelay + 240 + m * 26;
-          if (destCard && destCard.getAttribute('data-card-id') === mv.card.id) {
+          const delay = waveDelay + (alreadyRemoved ? 130 : 240) + m * 26;
+          const pv = view ? findPlayer(view, pid) : null;
+          const destCell = pv && pv.grid[mv.to] ? pv.grid[mv.to] : null;
+          const destOpen = !!(destCell && destCell.state === 'open');
+          // Hidden cards keep their back during the slide; never flash faces.
+          if (destCard && (destCard.getAttribute('data-card-id') === mv.card.id || !destOpen)) {
             animateFlight(destCard, from, toRect, {
               duration: 580,
               delay: delay,
@@ -1236,32 +1515,37 @@ function runActionAnimations(events: GameEvent[]): void {
               fill: 'both',
             });
           } else {
-            spawnGhost(mv.card, from, toRect, { faceUp: true, duration: 580, arc: up ? -46 : 30, delay: delay });
+            spawnGhost(mv.card, from, toRect, { faceUp: destOpen, duration: 580, arc: up ? -46 : 30, delay: delay });
           }
+          spawnTrail(from, toRect, delay + 30);
         }
       }
-      const dir: HiloDirection = ev.direction === 'left' ? 'left' : 'up';
-      let lastLand = 0;
-      let k = 0;
-      for (k = 0; k < ev.cells.length; k++) {
-        const cellRef = refs.cells[ev.cells[k]];
-        const from = cellRef ? rectInGame(cellRef.root) : null;
-        const card = ev.cards && ev.cards[k] ? ev.cards[k] : null;
-        const delay = waveDelay + 70 + k * 105;
-        if (from && to) {
-          spawnGhost(card, from, to, {
-            faceUp: !!card,
-            duration: 800,
-            arc: -118,
-            rot: dir === 'left' ? (k % 2 === 0 ? 9 : -5) : (k % 2 === 0 ? -7 : 7),
-            spin: dir === 'left' ? 20 : (k % 2 === 0 ? 26 : -26),
-            delay: delay,
-          });
+      if (!alreadyRemoved) {
+        const to = poolRefs ? rectInGame(poolRefs.discardTop) : null;
+        let lastLand = 0;
+        let k = 0;
+        for (k = 0; k < ev.cells.length; k++) {
+          const from = cellRect(ev.cells[k]);
+          const card = ev.cards && ev.cards[k] ? ev.cards[k] : null;
+          const delay = waveDelay + 70 + k * 105;
+          if (from) spawnRing(from, 'is-brass', waveDelay + 20 + k * 80);
+          if (from && to) {
+            spawnGhost(card, from, to, {
+              faceUp: !!card,
+              duration: 800,
+              arc: -118,
+              rot: dir === 'horizontal' ? (k % 2 === 0 ? 9 : -5) : (k % 2 === 0 ? -7 : 7),
+              spin: dir === 'horizontal' ? 20 : (k % 2 === 0 ? 26 : -26),
+              delay: delay,
+            });
+          }
+          lastLand = Math.max(lastLand, delay + 740);
         }
-        lastLand = Math.max(lastLand, delay + 740);
+        if (to) pulsePile(discardPile, 'is-landed', 580, lastLand);
+        hiloWaveDelays[pid] = waveDelay + 760;
+      } else {
+        hiloWaveDelays[pid] = waveDelay + 620;
       }
-      if (to) pulsePile(discardPile, 'is-landed', 580, lastLand);
-      hiloWaveDelays[pid] = waveDelay + 660;
     }
   }
 }
@@ -1788,11 +2072,17 @@ function processEventEffects(v: GameView, newEvents: GameEvent[], isLobby: boole
       playSfx('place');
       playSfx('flip');
     } else if (ev.type === 'hiloPending') {
-      showBanner('HiLo', name + ' wählt', 5200);
-      playSfx('hiloChoice');
+      if (!ev.final) {
+        const n = ev.cards ? ev.cards.length : (ev.cells ? ev.cells.length : 3);
+        showBanner('HiLo', name + ' räumt ' + String(n) + ' ab', 2400);
+        playSfx('hilo');
+      }
     } else if (ev.type === 'hilo') {
       const pid = ev.playerId || '';
-      if (!ev.final && !hiloAnnounced[pid]) {
+      if (ev.alreadyRemoved) {
+        // Cards already dissolved on hiloPending; this event only slides them.
+        playSfx('hiloChoice');
+      } else if (!ev.final && !hiloAnnounced[pid]) {
         hiloAnnounced[pid] = true;
         const n = ev.cards ? ev.cards.length : (ev.cells ? ev.cells.length : 3);
         showBanner('HiLo', name + ' räumt ' + String(n) + ' ab', 2800);
@@ -1858,8 +2148,9 @@ function applyView(next: GameView): void {
     renderLobby(next, newEvents);
   } else {
     ensureTable(next, newEvents);
+    const beforeSeatRects = tableBuilt ? captureSeatRects() : {};
     syncTable(next, newEvents);
-    runActionAnimations(newEvents);
+    runActionAnimations(newEvents, beforeSeatRects);
     let delay = 1000;
     if (hasHiloEvent(newEvents)) delay = 1900;
     else if (next.phase === 'roundEnd' || next.phase === 'gameOver') delay = 1050;

@@ -243,13 +243,13 @@ function hiloPotential(bot: PlayerView, direction: HiloDirection): number {
 }
 
 function chooseHiloDirection(bot: PlayerView, rng: Rng): HiloDirection {
-  const up = hiloPotential(bot, 'up');
-  const left = hiloPotential(bot, 'left');
+  const vertical = hiloPotential(bot, 'vertical');
+  const horizontal = hiloPotential(bot, 'horizontal');
   let dir: HiloDirection;
-  if (up > left) dir = 'up';
-  else if (left > up) dir = 'left';
-  else dir = rng() < 0.5 ? 'up' : 'left';
-  if (rng() < BOT_MISTAKE_RATE) dir = dir === 'up' ? 'left' : 'up';
+  if (vertical > horizontal) dir = 'vertical';
+  else if (horizontal > vertical) dir = 'horizontal';
+  else dir = rng() < 0.5 ? 'vertical' : 'horizontal';
+  if (rng() < BOT_MISTAKE_RATE) dir = dir === 'vertical' ? 'horizontal' : 'vertical';
   return dir;
 }
 
@@ -287,8 +287,8 @@ function fallbackActions(state: GameState, decision: BotDecision): GameAction[] 
     return out;
   }
   if (decision.kind === 'hilo') {
-    out.push({ type: 'resolveHilo', playerId: pid, direction: 'up' });
-    out.push({ type: 'resolveHilo', playerId: pid, direction: 'left' });
+    out.push({ type: 'resolveHilo', playerId: pid, direction: 'vertical' });
+    out.push({ type: 'resolveHilo', playerId: pid, direction: 'horizontal' });
     return out;
   }
   if (decision.kind === 'first') {

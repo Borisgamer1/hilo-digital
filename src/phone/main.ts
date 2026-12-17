@@ -3,7 +3,7 @@
 
 import { Card, cardName, formatCardValue, formatSigned } from '../shared/cards';
 import { brandMarkHtml, cardHtml, cardInnerHtml, ensureCardSprite, iconSvg } from '../shared/cardMarkup';
-import { GameView, PlayerView, selfPlayer, viewPlayer } from '../shared/views';
+import { CellView, GameView, PendingHiloView, PlayerView, selfPlayer, viewPlayer } from '../shared/views';
 import {
   getPeerOptions,
   HostCommand,
@@ -13,7 +13,7 @@ import {
   peerIdForRoom,
   safeParseMessage,
 } from '../shared/protocol';
-import { GameEvent, MAX_NAME_LENGTH } from '../shared/engine';
+import { GameEvent, GRID_SIZE, HiloDirection, MAX_NAME_LENGTH, compactGrid } from '../shared/engine';
 import { createSfx, SfxName, SfxPlayer } from '../shared/sfx';
 import {
   RelayConnection,
@@ -148,6 +148,11 @@ let sheetKeySeen = '';
 
 let cellRefs: CellRef[] = [];
 let hiloCompacting = false;
+let hiloChoiceReady = false;
+let hiloPendingKey = '';
+let hiloChoiceTimer: number | null = null;
+let hiloPreviewDir: HiloDirection | null = null;
+const HILO_REMOVE_MS = 900;
 let lobbySig = '';
 
 let sheetTimer: number | null = null;
@@ -547,6 +552,7 @@ function handleWelcome(msg: any): void {
   lastKind = 'none';
   drawMode = 'swap';
   hiloCompacting = false;
+  resetHiloChoice();
   lobbySig = '';
   joinErrorText = '';
   joinProgress = '';
@@ -1019,6 +1025,7 @@ function leaveSeat(): void {
   joined = false;
   view = null;
   selfId = null;
+  resetHiloChoice();
   connState = 'idle';
   joinAttempt = 0;
   pendingJoin = null;
@@ -1247,6 +1254,206 @@ function holdTargetRect(): RectBox | null {
 
 function discardTargetRect(): RectBox | null {
   return phoneRect(tableStrip.querySelector('[data-pile="discard"] .pile-visual'));
+}
+
+// ---------------------------------------------------------------------------
+// Diagonal HILO: remove cards visibly first, then choose horizontal/vertical
+// ---------------------------------------------------------------------------
+
+function clearHiloChoiceTimer(): void {
+  if (hiloChoiceTimer !== null) {
+    window.clearTimeout(hiloChoiceTimer);
+    hiloChoiceTimer = null;
+  }
+}
+
+function resetHiloChoice(): void {
+  clearHiloChoiceTimer();
+  hiloPendingKey = '';
+  hiloChoiceReady = false;
+  hiloPreviewDir = null;
+}
+
+function pendingHiloSelfKey(v: GameView | null): string {
+  if (!v || !v.pendingHilo || !v.selfId) return '';
+  const ph = v.pendingHilo;
+  if (ph.playerId !== v.selfId) return '';
+  const lineKey = ph.lines.map(function (line) { return line.join('.'); }).join(';');
+  return ph.playerId + '|' + ph.cells.join(',') + '|' + lineKey + '|' + String(v.roundNumber);
+}
+
+/**
+ * After the cards disappear (HILO_REMOVE_MS) the direction buttons unlock.
+ * The engine already removed the cards when pendingHilo arrived, so the
+ * player literally chooses the slide direction after the line is gone.
+ */
+function syncHiloChoiceState(next: GameView): void {
+  const key = pendingHiloSelfKey(next);
+  if (!key) {
+    if (hiloPendingKey || hiloChoiceTimer !== null || hiloPreviewDir) resetHiloChoice();
+    return;
+  }
+  if (key === hiloPendingKey) return;
+  resetHiloChoice();
+  hiloPendingKey = key;
+  if (!motionOkPhone()) {
+    hiloChoiceReady = true;
+    return;
+  }
+  const expected = key;
+  hiloChoiceTimer = window.setTimeout(function () {
+    hiloChoiceTimer = null;
+    if (hiloPendingKey !== expected || !view) return;
+    if (!view.pendingHilo || view.pendingHilo.playerId !== view.selfId) return;
+    hiloChoiceReady = true;
+    playSfx('hiloChoice');
+    vibrate(12);
+    renderSelf();
+    renderBoard();
+    renderDock();
+  }, HILO_REMOVE_MS);
+}
+
+/** Compacted layout for the live preview while a direction is pressed/swiped. */
+function buildHiloPreview(ph: PendingHiloView, dir: HiloDirection): { grid: CellView[]; moved: boolean[] } {
+  const empty = { state: 'empty' as const };
+  const fallback = { grid: [empty, empty, empty, empty, empty, empty, empty, empty, empty] as CellView[], moved: [false, false, false, false, false, false, false, false, false] };
+  const self = view ? selfPlayer(view) : null;
+  if (!self) return fallback;
+  const grid: (Card | null)[] = [];
+  const rev: boolean[] = [];
+  let i = 0;
+  for (i = 0; i < GRID_SIZE; i++) {
+    const c = self.grid[i];
+    if (!c || c.state === 'empty' || !c.card) {
+      grid.push(null);
+      rev.push(false);
+    } else {
+      grid.push(c.card);
+      rev.push(c.state === 'open');
+    }
+  }
+  const comp = compactGrid(grid, rev, dir);
+  const out: CellView[] = [];
+  const moved: boolean[] = [];
+  for (i = 0; i < GRID_SIZE; i++) {
+    const card = comp.grid[i];
+    if (!card) {
+      out.push({ state: 'empty' });
+      moved.push(false);
+      continue;
+    }
+    const orig = self.grid[i];
+    const origId = orig && orig.card ? orig.card.id : null;
+    out.push({ state: comp.revealed[i] ? 'open' : 'hidden', card: card });
+    moved.push(origId !== card.id);
+  }
+  return { grid: out, moved: moved };
+}
+
+function setHiloPreview(dir: HiloDirection | null): void {
+  if (hiloPreviewDir === dir) return;
+  hiloPreviewDir = dir;
+  if (view) renderBoard();
+  const btns = dock.querySelectorAll('[data-dock="hilo-horizontal"], [data-dock="hilo-vertical"]');
+  let i = 0;
+  for (i = 0; i < btns.length; i++) {
+    const b = btns[i] as HTMLElement;
+    const bd = b.getAttribute('data-dock') === 'hilo-horizontal' ? 'horizontal' : 'vertical';
+    if (dir && bd === dir) b.classList.add('is-preview');
+    else b.classList.remove('is-preview');
+  }
+}
+
+function chooseHiloDirection(dir: HiloDirection): void {
+  if (!view || !view.pendingHilo || view.pendingHilo.playerId !== view.selfId || !hiloChoiceReady || actionLock) return;
+  playSfx('hiloChoice');
+  vibrate([16, 28, 16]);
+  hiloPreviewDir = null;
+  sendAction({ type: 'resolveHilo', direction: dir });
+  renderBoard();
+}
+
+function phoneFinishFx(el: HTMLElement, anim: any, ms: number): void {
+  const done = function (): void {
+    if (el.parentNode) el.parentNode.removeChild(el);
+  };
+  if (anim && anim.finished && anim.finished.then) anim.finished.then(done, done);
+  else window.setTimeout(done, ms);
+}
+
+function spawnPhoneBeam(a: RectBox | null, b: RectBox | null, delay: number): void {
+  if (!motionOkPhone() || !a || !b) return;
+  const ax = a.x + a.w / 2;
+  const ay = a.y + a.h / 2;
+  const bx = b.x + b.w / 2;
+  const by = b.y + b.h / 2;
+  const dx = bx - ax;
+  const dy = by - ay;
+  const len = Math.sqrt(dx * dx + dy * dy);
+  if (len < 16) return;
+  const ang = Math.atan2(dy, dx) * 180 / Math.PI;
+  const bar = document.createElement('div');
+  bar.className = 'fx-beam';
+  bar.style.width = String(len) + 'px';
+  fxLayer.appendChild(bar);
+  const base = 'translate(' + ax + 'px,' + ay + 'px) rotate(' + ang + 'deg)';
+  const anim = (bar as any).animate(
+    [
+      { transform: base + ' scaleX(0)', opacity: 0 },
+      { transform: base + ' scaleX(1)', opacity: 1, offset: 0.34 },
+      { transform: base + ' scaleX(1)', opacity: 0.85, offset: 0.64 },
+      { transform: base + ' scaleX(1.04)', opacity: 0 },
+    ],
+    { duration: 700, delay: delay, easing: 'ease-out', fill: 'forwards' }
+  );
+  phoneFinishFx(bar, anim, delay + 800);
+}
+
+function spawnPhoneDissolve(card: Card | null, from: RectBox | null, delay: number, idx: number): void {
+  if (!motionOkPhone() || !from) return;
+  const wrap = document.createElement('div');
+  wrap.className = 'fx-card fx-dissolve';
+  wrap.style.width = String(from.w) + 'px';
+  wrap.style.height = String(from.h) + 'px';
+  wrap.style.fontSize = String(from.w / 10) + 'px';
+  wrap.innerHTML = '<div class="card' + (card ? ' is-faceup' : '') + '">' + cardInnerHtml(card) + '</div>';
+  fxLayer.appendChild(wrap);
+  const rot = idx % 2 === 0 ? 5 : -5;
+  const anim = (wrap as any).animate(
+    [
+      { transform: 'translate(' + from.x + 'px,' + from.y + 'px) rotate(0deg) scale(1)', opacity: 1 },
+      { transform: 'translate(' + from.x + 'px,' + (from.y - from.h * 0.18) + 'px) rotate(' + rot + 'deg) scale(1.06)', opacity: 1, offset: 0.38 },
+      { transform: 'translate(' + (from.x + from.w * 0.08) + 'px,' + (from.y - from.h * 0.24) + 'px) rotate(' + (rot * 1.8) + 'deg) scale(0.5)', opacity: 0 },
+    ],
+    { duration: 600, delay: delay, easing: PHONE_EASE, fill: 'both' }
+  );
+  phoneFinishFx(wrap, anim, delay + 720);
+}
+
+function spawnPhoneSweep(rect: RectBox | null, dir: HiloDirection, delay: number): void {
+  if (!motionOkPhone() || !rect) return;
+  const horizontal = dir === 'horizontal';
+  const el = document.createElement('div');
+  el.className = 'fx-sweep ' + (horizontal ? 'is-horizontal' : 'is-vertical');
+  el.style.left = String(rect.x) + 'px';
+  el.style.top = String(rect.y) + 'px';
+  el.style.width = String(horizontal ? Math.max(70, rect.w * 0.42) : rect.w) + 'px';
+  el.style.height = String(horizontal ? rect.h : Math.max(70, rect.h * 0.42)) + 'px';
+  fxLayer.appendChild(el);
+  const start = horizontal ? 'translateX(' + String(-rect.w * 0.55) + 'px)' : 'translateY(' + String(-rect.h * 0.55) + 'px)';
+  const zero = horizontal ? 'translateX(0px)' : 'translateY(0px)';
+  const end = horizontal ? 'translateX(' + String(rect.w * 0.95) + 'px)' : 'translateY(' + String(rect.h * 0.95) + 'px)';
+  const anim = (el as any).animate(
+    [
+      { transform: start, opacity: 0 },
+      { transform: zero, opacity: 1, offset: 0.38 },
+      { transform: end, opacity: 0.8, offset: 0.72 },
+      { transform: end, opacity: 0 },
+    ],
+    { duration: 520, delay: delay + 40, easing: 'ease-out', fill: 'forwards' }
+  );
+  phoneFinishFx(el, anim, delay + 640);
 }
 
 function preparePhoneAnimations(prev: GameView | null, next: GameView, events: GameEvent[]): void {
@@ -1497,18 +1704,47 @@ function runPhoneAnimations(prev: GameView | null, next: GameView, events: GameE
           pulsePilePhone('discard', 'is-landed', 460, 560);
         }
       }
-    } else if (ev.type === 'hilo' && ev.cells && ev.cells.length > 0) {
+    } else if (ev.type === 'hiloPending' && ev.cells && ev.cells.length > 0) {
       const waveDelay = waveDelays[pid] || 0;
       if (!isSelf) {
-        pulsePilePhone('discard', 'is-landed', 460, 260 + waveDelay);
-        waveDelays[pid] = waveDelay + 440;
+        waveDelays[pid] = waveDelay + 520;
+        continue;
+      }
+      // The three cards dissolve visibly before the direction choice appears.
+      const lines = ev.lines || [];
+      let l = 0;
+      for (l = 0; l < lines.length; l++) {
+        const line = lines[l];
+        if (line.length >= 3) spawnPhoneBeam(before.cells[line[0]], before.cells[line[2]], waveDelay + 20 + l * 70);
+      }
+      let k = 0;
+      for (k = 0; k < ev.cells.length; k++) {
+        const from = before.cells[ev.cells[k]];
+        const card = ev.cards && ev.cards[k] ? ev.cards[k] : null;
+        spawnPhoneDissolve(card, from, waveDelay + 50 + k * 85, k);
+      }
+      board.classList.remove('is-hilo-removing');
+      void board.offsetWidth;
+      board.classList.add('is-hilo-removing');
+      window.setTimeout(function () { board.classList.remove('is-hilo-removing'); }, 1100);
+      waveDelays[pid] = waveDelay + 560;
+    } else if (ev.type === 'hilo' && ev.cells && ev.cells.length > 0) {
+      const alreadyRemoved = !!ev.alreadyRemoved;
+      const dir: HiloDirection = ev.direction === 'horizontal' ? 'horizontal' : 'vertical';
+      const waveDelay = waveDelays[pid] || 0;
+      if (!isSelf) {
+        if (!alreadyRemoved) pulsePilePhone('discard', 'is-landed', 460, 260 + waveDelay);
+        waveDelays[pid] = waveDelay + (alreadyRemoved ? 360 : 440);
         continue;
       }
       const toDiscard = discardTargetRect();
-      board.classList.remove('is-hilo');
+      board.classList.remove('is-hilo', 'is-hilo-horizontal', 'is-hilo-vertical');
       void board.offsetWidth;
-      board.classList.add('is-hilo');
-      window.setTimeout(function () { board.classList.remove('is-hilo'); }, 900);
+      board.classList.add('is-hilo', dir === 'horizontal' ? 'is-hilo-horizontal' : 'is-hilo-vertical');
+      window.setTimeout(function () {
+        board.classList.remove('is-hilo', 'is-hilo-horizontal', 'is-hilo-vertical');
+      }, 900);
+      spawnPhoneSweep(phoneRect(board), dir, waveDelay + (alreadyRemoved ? 0 : 70));
       // Remaining cards slide together into their new cells (no gaps, no placeholders).
       if (ev.moves && ev.moves.length > 0) {
         let m = 0;
@@ -1520,15 +1756,19 @@ function runPhoneAnimations(prev: GameView | null, next: GameView, events: GameE
           const toRect = destCard ? phoneRect(destCard) : phoneRect(toCellEl);
           if (!from || !toRect) continue;
           const up = mv.to < mv.from;
-          const delay = waveDelay + 150 + m * 16;
-          if (destCard && destCard.getAttribute('data-card-id') === mv.card.id) {
+          const delay = waveDelay + (alreadyRemoved ? 110 : 190) + m * 16;
+          const pvSelf = view ? selfPlayer(view) : null;
+          const destCell = pvSelf && pvSelf.grid[mv.to] ? pvSelf.grid[mv.to] : null;
+          const destOpen = !!(destCell && destCell.state === 'open');
+          // Hidden cards keep their back during the slide; never flash faces.
+          if (destCard && (destCard.getAttribute('data-card-id') === mv.card.id || !destOpen)) {
             animatePhoneCard(destCard, from, toRect, { duration: 420, delay: delay, arc: up ? -26 : 16, rot: up ? -2 : 2 });
           } else {
-            spawnPhoneGhost(mv.card, from, toRect, { faceUp: true, duration: 420, delay: delay, arc: up ? -26 : 16 });
+            spawnPhoneGhost(mv.card, from, toRect, { faceUp: destOpen, duration: 420, delay: delay, arc: up ? -26 : 16 });
           }
         }
       }
-      if (toDiscard) {
+      if (toDiscard && !alreadyRemoved) {
         let lastLand = 0;
         let k = 0;
         for (k = 0; k < ev.cells.length; k++) {
@@ -1550,7 +1790,7 @@ function runPhoneAnimations(prev: GameView | null, next: GameView, events: GameE
         }
         pulsePilePhone('discard', 'is-landed', 460, lastLand);
       }
-      waveDelays[pid] = waveDelay + 460;
+      waveDelays[pid] = waveDelay + (alreadyRemoved ? 380 : 460);
     }
   }
 }
@@ -1596,15 +1836,22 @@ function handlePhoneEvents(prev: GameView | null, next: GameView, events: GameEv
       }
     } else if (ev.type === 'hiloPending') {
       const mineNow = !!(next.pendingHilo && next.pendingHilo.playerId === selfNow);
-      if (mineNow) {
-        playSfx('hiloChoice');
-        vibrate([24, 40, 24]);
-      } else {
-        playSfx('hiloChoice');
-        vibrate(12);
+      playSfx('hilo');
+      vibrate(mineNow ? [24, 40, 24] : 12);
+      if (!mineNow) {
+        const nPending = ev.cards ? ev.cards.length : (ev.cells ? ev.cells.length : 3);
+        notify('hilo', 'HiLo', (name || 'Ein Spieler') + ' räumt ' + String(nPending) + ' ab', 2000);
       }
     } else if (ev.type === 'hilo') {
       if (ev.final) continue;
+      if (ev.alreadyRemoved) {
+        // Slide after the direction choice; the removal was already announced.
+        if (!isSelf) {
+          playSfx('hiloChoice');
+          vibrate(8);
+        }
+        continue;
+      }
       if (announced[pid]) continue;
       announced[pid] = true;
       if (isSelf) {
@@ -1815,7 +2062,7 @@ function selfSubtitle(self: PlayerView): string {
   }
   if (view.phase === 'playing') {
     if (self.isCurrent) {
-      if (view.pendingHilo) return 'HiLo – Richtung wählen';
+      if (view.pendingHilo) return hiloChoiceReady ? 'Richtung wählen' : 'HiLo!';
       if (view.pending && view.pending.playerId === self.id) {
         return view.pending.source === 'draw' ? 'Karte gezogen' : 'Ablage genommen';
       }
@@ -1929,18 +2176,32 @@ function renderTable(): void {
     '</button>';
 }
 
+let boardWasPreviewing = false;
+
 function renderBoard(): void {
   if (!view) return;
   const self = selfPlayer(view);
   const info = getInteraction();
-  const hiloCells = view.pendingHilo && view.pendingHilo.playerId === (view.selfId || '') ? view.pendingHilo.cells : null;
+  const phMine = view.pendingHilo && view.pendingHilo.playerId === (view.selfId || '') ? view.pendingHilo : null;
+  const hiloCells = phMine ? phMine.cells : null;
+  const previewActive = !!(phMine && hiloChoiceReady && hiloPreviewDir);
+  const preview = previewActive && phMine && hiloPreviewDir ? buildHiloPreview(phMine, hiloPreviewDir) : null;
+  if (previewActive) board.classList.add('is-previewing');
+  else board.classList.remove('is-previewing');
+  if (previewActive && hiloPreviewDir) board.setAttribute('data-preview-dir', hiloPreviewDir);
+  else board.removeAttribute('data-preview-dir');
+  if (phMine && hiloChoiceReady) board.classList.add('is-hilo-choosing');
+  else board.classList.remove('is-hilo-choosing');
+  const instant = roundDealPending || hiloCompacting || !!phMine || boardWasPreviewing;
   let i = 0;
   for (i = 0; i < 9; i++) {
     const ref = cellRefs[i];
     if (!ref) continue;
-    const cell = self ? self.grid[i] : { state: 'empty' as 'empty' };
+    const cell = preview ? preview.grid[i] : (self ? self.grid[i] : { state: 'empty' as 'empty' });
     const state = cell.state;
     const card: Card | null = cell.card ? cell.card : null;
+    const isRemovedCell = !!(hiloCells && hiloCells.indexOf(i) >= 0);
+    const previewMove = !!(preview && preview.moved[i]);
 
     if (state === 'empty' || !card) {
       if (ref.timer) {
@@ -1954,11 +2215,16 @@ function renderBoard(): void {
       ref.cardId = null;
       ref.state = 'empty';
       ref.btn.classList.add('is-empty');
-      ref.btn.classList.remove('is-selectable', 'is-selected', 'is-hilo-line');
+      ref.btn.classList.remove('is-selectable', 'is-selected', 'is-hilo-line', 'is-hilo-cleared', 'is-preview-move');
+      // Cleared cells of a pending diagonal stay visibly marked until the slide.
+      if (isRemovedCell && !previewActive) {
+        ref.btn.classList.add('is-hilo-line');
+        ref.btn.classList.add('is-hilo-cleared');
+      }
       ref.btn.disabled = true;
       ref.btn.setAttribute('data-state', 'empty');
       ref.btn.removeAttribute('data-card');
-      ref.btn.setAttribute('aria-label', 'Feld ' + String(i + 1) + ', leer');
+      ref.btn.setAttribute('aria-label', 'Feld ' + String(i + 1) + (isRemovedCell && !previewActive ? ', weggeräumt' : ', leer'));
       ref.btn.setAttribute('aria-pressed', 'false');
       continue;
     }
@@ -1993,7 +2259,7 @@ function renderBoard(): void {
       ref.cardId = card.id;
       if (state === 'open') {
         ref.cardEl.classList.add('is-faceup');
-        if (!roundDealPending && !hiloCompacting) {
+        if (!instant) {
           void ref.cardEl.offsetWidth;
           ref.cardEl.classList.add('is-swapping');
           const el = ref.cardEl;
@@ -2008,19 +2274,23 @@ function renderBoard(): void {
       ref.state = state;
     } else if (ref.state !== state) {
       if (state === 'open') {
-        const delay = nextFlipDelays[i] || 0;
-        ref.cardEl.style.setProperty('--flip-delay', String(delay) + 'ms');
-        ref.cardEl.style.setProperty('--reveal-delay', String(delay) + 'ms');
-        ref.cardEl.classList.add('is-faceup');
-        ref.cardEl.classList.remove('is-revealed');
-        void ref.cardEl.offsetWidth;
-        ref.cardEl.classList.add('is-revealed');
-        const el = ref.cardEl;
-        window.setTimeout(function () {
-          el.classList.remove('is-revealed');
-          el.style.removeProperty('--reveal-delay');
-          el.style.removeProperty('--flip-delay');
-        }, delay + 1050);
+        if (instant) {
+          ref.cardEl.classList.add('is-faceup');
+        } else {
+          const delay = nextFlipDelays[i] || 0;
+          ref.cardEl.style.setProperty('--flip-delay', String(delay) + 'ms');
+          ref.cardEl.style.setProperty('--reveal-delay', String(delay) + 'ms');
+          ref.cardEl.classList.add('is-faceup');
+          ref.cardEl.classList.remove('is-revealed');
+          void ref.cardEl.offsetWidth;
+          ref.cardEl.classList.add('is-revealed');
+          const el = ref.cardEl;
+          window.setTimeout(function () {
+            el.classList.remove('is-revealed');
+            el.style.removeProperty('--reveal-delay');
+            el.style.removeProperty('--flip-delay');
+          }, delay + 1050);
+        }
       } else {
         ref.cardEl.classList.remove('is-faceup');
         ref.cardEl.style.removeProperty('--flip-delay');
@@ -2036,11 +2306,15 @@ function renderBoard(): void {
     else ref.btn.classList.remove('is-selectable');
     if (selected) ref.btn.classList.add('is-selected');
     else ref.btn.classList.remove('is-selected');
+    ref.btn.classList.remove('is-hilo-line', 'is-hilo-cleared', 'is-preview-move');
+    if (isRemovedCell && !previewActive) {
+      ref.btn.classList.add('is-hilo-line', 'is-hilo-cleared');
+    }
+    if (previewMove) ref.btn.classList.add('is-preview-move');
     ref.btn.setAttribute('aria-label', 'Feld ' + String(i + 1) + ', ' + (state === 'open' ? cardName(card) : 'verdeckt'));
     ref.btn.setAttribute('aria-pressed', selected ? 'true' : 'false');
-    if (hiloCells && hiloCells.indexOf(i) >= 0) ref.btn.classList.add('is-hilo-line');
-    else ref.btn.classList.remove('is-hilo-line');
   }
+  boardWasPreviewing = previewActive;
 }
 
 function hostBtn(cmd: string, label: string, icon: string, cls: string): string {
@@ -2082,20 +2356,27 @@ function renderDock(): void {
     const mine = ph.playerId === self.id;
     const phName = playerNameOf(view, ph.playerId) || 'Mitspieler';
     if (mine) {
+      if (!hiloChoiceReady) {
+        // First the three cards dissolve on the board, then the choice unlocks.
+        setDock('hilo-remove',
+          '<div class="dock-head"><div class="dock-row"><div class="dock-title">HiLo!</div><div class="hilo-tag">Karten weg</div></div></div>' +
+          '<div class="hilo-removing" aria-hidden="true"><i></i><i></i><i></i></div>');
+        return;
+      }
       setDock('hilo',
-        '<div class="dock-head"><div class="dock-row"><div class="dock-title">HiLo – wohin schieben?</div><div class="hilo-tag">Diagonale</div></div></div>' +
+        '<div class="dock-head"><div class="dock-row"><div class="dock-title">HiLo – wohin?</div><div class="hilo-tag">Tippen / Wischen</div></div></div>' +
         '<div class="hilo-choice">' +
-        '<button type="button" class="dock-btn hilo-btn" data-dock="hilo-up" aria-label="Nach oben schieben"' + (locked ? ' disabled' : '') + '>' +
-        '<span class="hilo-arrow">' + iconSvg('arrowUp') + '</span><span class="hilo-btn-text"><b>Nach oben</b></span></button>' +
-        '<button type="button" class="dock-btn hilo-btn" data-dock="hilo-left" aria-label="Nach links schieben"' + (locked ? ' disabled' : '') + '>' +
-        '<span class="hilo-arrow">' + iconSvg('arrowLeft') + '</span><span class="hilo-btn-text"><b>Nach links</b></span></button>' +
+        '<button type="button" class="dock-btn hilo-btn' + (hiloPreviewDir === 'horizontal' ? ' is-preview' : '') + '" data-dock="hilo-horizontal" aria-label="Waagrecht zusammenschieben"' + (locked ? ' disabled' : '') + '>' +
+        '<span class="hilo-arrow">' + iconSvg('arrowsH') + '</span><span class="hilo-btn-text"><b>Waagrecht</b><small>Spalten zusammen</small></span></button>' +
+        '<button type="button" class="dock-btn hilo-btn' + (hiloPreviewDir === 'vertical' ? ' is-preview' : '') + '" data-dock="hilo-vertical" aria-label="Senkrecht zusammenschieben"' + (locked ? ' disabled' : '') + '>' +
+        '<span class="hilo-arrow">' + iconSvg('arrowsV') + '</span><span class="hilo-btn-text"><b>Senkrecht</b><small>Zeilen zusammen</small></span></button>' +
         '</div>');
       return;
     }
     const phTarget = viewPlayer(view, ph.playerId);
     let waitHtml =
       '<div class="dock-head"><div class="dock-row"><div class="dock-title">HiLo</div><div class="hilo-tag">Diagonale</div></div>' +
-      '<div class="dock-text">' + esc(phName) + ' wählt die Richtung</div></div>';
+      '<div class="dock-text">' + esc(phName) + ' schiebt zusammen</div></div>';
     if (isHost() && phTarget && !phTarget.connected) {
       waitHtml += '<div class="dock-actions">' + hostBtn('autoHilo', 'Für ' + phName + ' wählen', 'check', 'is-primary is-full') + '</div>';
     }
@@ -2576,6 +2857,7 @@ function renderAll(): void {
     drawMode = 'swap';
   }
 
+  syncHiloChoiceState(view);
   syncSelection();
   renderHeader();
   renderSelf();
@@ -2650,12 +2932,8 @@ function handleDockAction(action: string | null): void {
     renderSheet();
     return;
   }
-  if (action === 'hilo-up' || action === 'hilo-left') {
-    if (actionLock) return;
-    if (!view.pendingHilo || view.pendingHilo.playerId !== view.selfId) return;
-    playSfx('hiloChoice');
-    vibrate(18);
-    sendAction({ type: 'resolveHilo', direction: action === 'hilo-up' ? 'up' : 'left' });
+  if (action === 'hilo-horizontal' || action === 'hilo-vertical') {
+    chooseHiloDirection(action === 'hilo-horizontal' ? 'horizontal' : 'vertical');
   }
 }
 
@@ -2793,6 +3071,67 @@ function init(): void {
     handleDockAction(target.getAttribute('data-dock'));
   });
 
+  // Diagonal HILO: holding a direction previews the compacted field; swiping
+  // across the board picks horizontal or vertical.
+  let hiloSwipe: { x: number; y: number; id: number } | null = null;
+  let hiloPressId: number | null = null;
+  dock.addEventListener('pointerdown', function (ev) {
+    const target = (ev.target as Element).closest('[data-dock="hilo-horizontal"], [data-dock="hilo-vertical"]') as HTMLButtonElement | null;
+    if (!target || target.disabled) return;
+    if (!view || !view.pendingHilo || view.pendingHilo.playerId !== view.selfId || !hiloChoiceReady || actionLock) return;
+    hiloPressId = ev.pointerId;
+    setHiloPreview(target.getAttribute('data-dock') === 'hilo-horizontal' ? 'horizontal' : 'vertical');
+    playSfx('tick');
+    vibrate(6);
+  });
+  dock.addEventListener('pointerup', function (ev) {
+    if (hiloPressId === null || ev.pointerId !== hiloPressId) return;
+    hiloPressId = null;
+    window.setTimeout(function () {
+      if (!hiloPreviewDir) return;
+      if (!view || !view.pendingHilo || view.pendingHilo.playerId !== view.selfId || !hiloChoiceReady) return;
+      setHiloPreview(null);
+    }, 70);
+  });
+  dock.addEventListener('pointercancel', function () {
+    hiloPressId = null;
+    if (view && view.pendingHilo && view.pendingHilo.playerId === view.selfId) setHiloPreview(null);
+  });
+  board.addEventListener('pointerdown', function (ev) {
+    if (!view || !view.pendingHilo || view.pendingHilo.playerId !== view.selfId || !hiloChoiceReady || actionLock) return;
+    hiloSwipe = { x: ev.clientX, y: ev.clientY, id: ev.pointerId };
+    setHiloPreview(null);
+  });
+  board.addEventListener('pointermove', function (ev) {
+    if (!hiloSwipe || ev.pointerId !== hiloSwipe.id) return;
+    const dx = ev.clientX - hiloSwipe.x;
+    const dy = ev.clientY - hiloSwipe.y;
+    if (Math.abs(dx) < 14 && Math.abs(dy) < 14) return;
+    const dir: HiloDirection = Math.abs(dx) >= Math.abs(dy) ? 'horizontal' : 'vertical';
+    if (hiloPreviewDir !== dir) {
+      setHiloPreview(dir);
+      playSfx('tick');
+      vibrate(6);
+    }
+  });
+  const endBoardSwipe = function (ev: PointerEvent): void {
+    if (!hiloSwipe || ev.pointerId !== hiloSwipe.id) return;
+    const dx = ev.clientX - hiloSwipe.x;
+    const dy = ev.clientY - hiloSwipe.y;
+    hiloSwipe = null;
+    if (!view || !view.pendingHilo || view.pendingHilo.playerId !== view.selfId || !hiloChoiceReady || actionLock) return;
+    if (Math.abs(dx) < 42 && Math.abs(dy) < 42) {
+      setHiloPreview(null);
+      return;
+    }
+    chooseHiloDirection(Math.abs(dx) >= Math.abs(dy) ? 'horizontal' : 'vertical');
+  };
+  board.addEventListener('pointerup', endBoardSwipe);
+  board.addEventListener('pointercancel', function () {
+    hiloSwipe = null;
+    if (view && view.pendingHilo && view.pendingHilo.playerId === view.selfId) setHiloPreview(null);
+  });
+
   resultSheet.addEventListener('click', function (ev) {
     const el = ev.target as Element;
     if (el === resultSheet) {
@@ -2880,6 +3219,8 @@ function init(): void {
     isToastVisible: function () { return toastEl.classList.contains('is-visible'); },
     getToastKind: function () { return toastEl.getAttribute('data-kind') || ''; },
     getSfxStats: function () { return sfx.getStats(); },
+    isHiloChoiceReady: function () { return hiloChoiceReady; },
+    getHiloPreviewDir: function () { return hiloPreviewDir || ''; },
   };
 }
 

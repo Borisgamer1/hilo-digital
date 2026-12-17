@@ -378,6 +378,8 @@ const ICON_PATHS: { [key: string]: string } = {
   card: '<rect x="6" y="3.5" width="12" height="17" rx="2"/><path d="M12 8v8M8.5 12h7"/>',
   bell: '<path d="M6 9.5a6 6 0 0 1 12 0c0 4 1.6 5.6 2.2 6.2H3.8C4.4 15.1 6 13.5 6 9.5z"/><path d="M10 19a2.2 2.2 0 0 0 4 0"/>',
   spark: '<path d="M12 3v4M12 17v4M3 12h4M17 12h4M6.3 6.3l2.5 2.5M15.2 15.2l2.5 2.5M17.7 6.3l-2.5 2.5M8.8 15.2l-2.5 2.5"/>',
+  arrowsH: '<path d="M3 12h18M7 8l-4 4 4 4M17 8l4 4-4 4"/>',
+  arrowsV: '<path d="M12 3v18M8 7l4-4 4 4M8 17l4 4 4-4"/>',
 };
 
 export function iconSvg(name: string, className?: string): string {

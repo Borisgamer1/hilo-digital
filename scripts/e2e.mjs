@@ -122,7 +122,10 @@ async function waitTurnFinished(phone, prevId, preferDir) {
   );
   const pv = await phoneView(phone);
   if (pv && pv.phase === 'playing' && pv.currentPlayerId === prevId && pv.pendingHilo) {
-    const selector = preferDir === 'left' ? '[data-dock="hilo-left"]' : '[data-dock="hilo-up"]';
+    const selector = preferDir === 'left' || preferDir === 'horizontal' ? '[data-dock="hilo-horizontal"]' : '[data-dock="hilo-vertical"]';
+    // The direction buttons unlock only after the three cards have disappeared.
+    await phone.waitForSelector(selector, { timeout: 10000 });
+    await phone.waitForFunction(() => window.__HILO_PHONE__.isHiloChoiceReady(), null, { timeout: 5000 });
     await phone.click(selector);
     await phone.waitForFunction(
       (id) => {
@@ -792,13 +795,43 @@ async function main() {
       return !!(v && v.pendingHilo && v.pendingHilo.cells.length === 3);
     }, null, { timeout: 20000 });
     assert((await tv.locator('.seat .cell.is-hilo-line').count()) === 3, 'TV hebt die Diagonale (3 Felder) hervor');
+    assert((await tv.locator('.seat .cell.is-hilo-cleared').count()) === 3, 'TV markiert die weggeräumten Felder');
     assert((await tv.locator('#poolCenter.is-hilo-choice').count()) === 1, 'TV zeigt den HILO-Richtungshinweis');
-    await diagPhone.waitForSelector('[data-dock="hilo-up"]', { timeout: 10000 });
-    await diagPhone.waitForSelector('[data-dock="hilo-left"]', { timeout: 10000 });
-    assert((await diagPhone.locator('.cell.is-hilo-line').count()) === 3, 'Handy hebt die Diagonale hervor');
+    // The three diagonal cards are already gone before the player chooses.
+    const tvCleared = await tvView(tv);
+    const tvDiagP = tvCleared.players.find((p) => p.id === tvCleared.pendingHilo.playerId);
+    assert(tvDiagP.grid[0].state === 'empty' && tvDiagP.grid[4].state === 'empty' && tvDiagP.grid[8].state === 'empty', 'TV: Diagonale Karten sind vor der Richtungswahl aus dem Feld entfernt');
+    await diagPhone.waitForFunction(() => {
+      const h = window.__HILO_PHONE__;
+      const pv = h.getView();
+      if (!pv) return false;
+      const p = pv.players.find((x) => x.id === pv.selfId);
+      return !!(p && p.grid[0].state === 'empty' && p.grid[4].state === 'empty' && p.grid[8].state === 'empty');
+    }, null, { timeout: 10000 });
+    // Before the removal delay ends, the phone shows "Karten weg" and no direction buttons.
+    assert((await diagPhone.locator('[data-dock="hilo-horizontal"]').count()) === 0, 'Handy zeigt die Richtungswahl noch nicht während die Karten verschwinden');
+    await diagPhone.waitForSelector('[data-dock="hilo-horizontal"]', { timeout: 10000 });
+    await diagPhone.waitForSelector('[data-dock="hilo-vertical"]', { timeout: 10000 });
+    await diagPhone.waitForFunction(() => window.__HILO_PHONE__.isHiloChoiceReady(), null, { timeout: 5000 });
+    assert((await diagPhone.locator('.cell.is-hilo-line').count()) === 3, 'Handy hebt die weggeräumten Felder weiter hervor');
+    assert((await diagPhone.locator('.cell.is-hilo-cleared').count()) === 3, 'Handy markiert die 3 leeren Felder');
+    assert((await diagPhone.locator('[data-dock="hilo-horizontal"]').textContent()).includes('Waagrecht'), 'Handy-Knopf heißt Waagrecht');
+    assert((await diagPhone.locator('[data-dock="hilo-vertical"]').textContent()).includes('Senkrecht'), 'Handy-Knopf heißt Senkrecht');
     await shot(tv, '15-tv-hilo-choice.png');
     await shot(diagPhone, '16-phone-hilo-choice.png');
-    await diagPhone.click('[data-dock="hilo-left"]');
+    // Hold "Waagrecht" to preview the compacted board before releasing (= choosing).
+    const hBtn = await diagPhone.locator('[data-dock="hilo-horizontal"]').boundingBox();
+    assert(!!hBtn, 'Waagrecht-Knopf hat eine Position');
+    await diagPhone.mouse.move(hBtn.x + hBtn.width / 2, hBtn.y + hBtn.height / 2);
+    await diagPhone.mouse.down();
+    await diagPhone.waitForFunction(() => {
+      const h = window.__HILO_PHONE__;
+      const b = document.getElementById('board');
+      return h.getHiloPreviewDir() === 'horizontal' && !!b && b.classList.contains('is-previewing');
+    }, null, { timeout: 5000 });
+    assert((await diagPhone.locator('.cell.is-preview-move').count()) > 0, 'Handy zeigt beim Halten eine Vorschau der verschobenen Karten');
+    await shot(diagPhone, '16b-phone-hilo-preview.png');
+    await diagPhone.mouse.up();
     await tv.waitForFunction((prevId) => {
       const v = window.__HILO_TV__.getView();
       if (!v) return false;
@@ -811,7 +844,7 @@ async function main() {
       if (!p) return false;
       return p.grid[2].state === 'empty' && p.grid[5].state === 'empty' && p.grid[8].state === 'empty' && p.grid[0].state !== 'empty' && p.grid[3].state !== 'empty' && p.grid[6].state !== 'empty';
     }, diagCurId, { timeout: 20000 });
-    ok('Diagonale HILO: „Nach links“ gewählt, zwei volle Spalten, leere Felder ohne Platzhalter');
+    ok('Diagonale HILO: erst Karten weg, dann „Waagrecht“ mit Vorschau gewählt, zwei volle Spalten, leere Felder ohne Platzhalter');
     await tv.waitForTimeout(160);
     await shot(tv, '17-tv-hilo-slide.png');
     await tv.waitForTimeout(1200);

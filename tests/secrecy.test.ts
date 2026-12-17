@@ -166,6 +166,11 @@ describe('secrecy: TV and phone views', () => {
     expect(ben.pendingHilo!.cells).toEqual([0, 4, 8]);
     expect(tv.hostId).toBe('p1');
     expect(ben.hostId).toBe('p1');
+    // The cleared cells are already empty for everyone while the direction is open.
+    expect(tv.players[0].grid[0].state).toBe('empty');
+    expect(tv.players[0].grid[4].state).toBe('empty');
+    expect(tv.players[0].grid[8].state).toBe('empty');
+    expect(ben.players[0].grid[4].state).toBe('empty');
     // Still no face-down cards leak through the pending HILO view.
     tv.players.forEach(function (p) {
       p.grid.forEach(function (cell) {

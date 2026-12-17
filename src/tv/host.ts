@@ -275,7 +275,7 @@ export function createHost(initialRoomCode: string | null, cb: HostCallbacks): H
     if (!raw || typeof raw !== 'object') return null;
     const type = String(raw.type || '');
     if (type === 'resolveHilo') {
-      if (raw.direction !== 'up' && raw.direction !== 'left') return null;
+      if (raw.direction !== 'horizontal' && raw.direction !== 'vertical') return null;
       return { type: 'resolveHilo', playerId: playerId, direction: raw.direction };
     }
     if (type === 'revealInitial') {
@@ -349,7 +349,7 @@ export function createHost(initialRoomCode: string | null, cb: HostCallbacks): H
   function doAutoHilo(): EngineResult {
     const ph = state.pendingHilo;
     if (!ph) return { ok: false, code: 'no_hilo_choice', error: 'Es gibt keine offene HiLo-Auswahl.' };
-    return applyAction(state, { type: 'resolveHilo', playerId: ph.playerId, direction: 'up' }, Math.random);
+    return applyAction(state, { type: 'resolveHilo', playerId: ph.playerId, direction: 'vertical' }, Math.random);
   }
 
   function handleHostCommand(entry: ConnEntry, msg: any): void {
