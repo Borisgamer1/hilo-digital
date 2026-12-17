@@ -27,7 +27,7 @@ import {
   feltLogoHtml,
   iconSvg,
 } from '../shared/cardMarkup';
-import { HostHandle, HostStatus, createHost } from './host';
+import { HostHandle, HostLinkInfo, HostStatus, createHost } from './host';
 import { createSfx, SfxName, SfxPlayer } from '../shared/sfx';
 import { createNarrator, NarrationOptions, Narrator, NarratorKey } from '../shared/narrator';
 
@@ -136,6 +136,8 @@ const toastEl = byId('toast');
 let view: GameView | null = null;
 let host: HostHandle | null = null;
 let hostStatus: HostStatus = 'connecting';
+let hostLinks: HostLinkInfo | null = null;
+let connectSig = '';
 let roomCode = '';
 let joinUrl = '';
 let joinBase: string | undefined = undefined;
@@ -487,9 +489,8 @@ function hideBanner(): void {
 function showLastRound(name: string): void {
   lastRoundEl.innerHTML =
     '<div class="lr-inner">' +
-    '<div class="lr-kicker">Achtung</div>' +
-    '<div class="lr-title">Letzte Runde!</div>' +
-    '<div class="lr-sub">' + esc(name) + ' hat die letzte Karte aufgedeckt.</div>' +
+    '<div class="lr-title">Letzte Runde</div>' +
+    '<div class="lr-sub">' + esc(name) + ' hat die letzte Karte aufgedeckt</div>' +
     '<div class="lr-cta">Jeder hat noch <b>einen Zug</b></div>' +
     '</div>';
   showEl(lastRoundEl, true);
@@ -545,7 +546,7 @@ function renderLobby(v: GameView, newEvents: GameEvent[]): void {
           '<span class="seat-num">' + String(slot + 1) + '</span>' +
           '<div class="roster-info">' +
           '<div class="roster-name">' + esc(p.name) + '</div>' +
-          '<div class="roster-state">' + (offline ? 'Offline' : (isHost ? 'Host · startet am Handy' : 'Bereit')) + '</div>' +
+          '<div class="roster-state">' + (offline ? 'Offline' : 'Bereit') + '</div>' +
           '</div>' +
           (isHost ? '<span class="roster-badge">' + iconSvg('crown') + 'Host</span>' : '') +
           '</div>';
@@ -559,13 +560,13 @@ function renderLobby(v: GameView, newEvents: GameEvent[]): void {
   const host = findPlayer(v, v.hostId);
   let hint = '';
   if (!host) {
-    hint = 'Der erste Spieler, der beitritt, ist Host und startet das Spiel am Handy.';
+    hint = 'Wer zuerst beitritt, ist Host.';
   } else if (v.players.length < 2) {
-    hint = host.name + ' ist Host. Es fehlt noch mindestens ein Spieler.';
+    hint = host.name + ' ist Host. Es fehlt noch ein Spieler.';
   } else if (!v.canStart) {
-    hint = 'Wartet auf ' + host.name + ' (Host) – er startet am Handy, sobald alle verbunden sind.';
+    hint = host.connected ? 'Wartet auf Verbindung.' : 'Wartet auf ' + host.name + '.';
   } else {
-    hint = host.name + ' ist Host und startet das Spiel am Handy.';
+    hint = host.name + ' startet am Handy.';
   }
   if (lobbyHint.textContent !== hint) lobbyHint.textContent = hint;
 }
@@ -962,8 +963,8 @@ function syncPool(v: GameView, initial: boolean): void {
     const name = playerName(v, ph.playerId);
     centerKey = 'hilochoice|' + ph.playerId + '|' + ph.cells.join(',');
     centerHtml =
-      '<div class="pool-hilo-badge">HILO</div>' +
-      '<div class="pool-center-text"><b>' + esc(name) + '</b> wählt die Richtung am Handy</div>';
+      '<div class="pool-hilo-badge">HiLo</div>' +
+      '<div class="pool-center-text"><b>' + esc(name) + '</b> wählt die Richtung</div>';
   } else {
     let label = '';
     if (v.phase === 'reveal2') label = 'Startkarten';
@@ -1299,11 +1300,11 @@ function defaultStatus(v: GameView): string {
   if (v.phase === 'playing') {
     const cur = findPlayer(v, v.currentPlayerId);
     if (!cur) return '';
-    if (v.pendingHilo) return cur.name + ' wählt die HiLo-Richtung am Handy';
+    if (v.pendingHilo) return cur.name + ' wählt die HiLo-Richtung';
     if (!cur.connected) return cur.name + ' offline';
     if (v.pending) {
       if (v.pending.source === 'draw') return cur.name + ' zieht · ' + cardName(v.pending.card);
-      return cur.name + ' nimmt von der Ablage · ' + cardName(v.pending.card);
+      return cur.name + ' nimmt · ' + cardName(v.pending.card);
     }
     return cur.name + ' ist am Zug';
   }
@@ -1325,13 +1326,12 @@ function eventStatus(ev: GameEvent, v: GameView): string {
   if (ev.type === 'takeDiscard') return name + ' nimmt ' + (ev.card ? cardName(ev.card) : 'von der Ablage');
   if (ev.type === 'swap') return name + ' tauscht';
   if (ev.type === 'discardReveal') return name + ' deckt auf';
-  if (ev.type === 'hiloPending') return 'HILO · ' + name + ' wählt die Richtung';
+  if (ev.type === 'hiloPending') return 'HiLo · ' + name + ' wählt die Richtung';
   if (ev.type === 'hilo') {
     const n = ev.cards ? ev.cards.length : (ev.cells ? ev.cells.length : 3);
-    const dirTxt = ev.direction === 'left' ? 'seitlich' : 'nach oben';
-    return 'HILO · ' + name + ' räumt ' + String(n) + ' ab · ' + dirTxt + ' geschoben';
+    return 'HiLo · ' + name + ' räumt ' + String(n) + ' ab';
   }
-  if (ev.type === 'lastRound') return 'Letzte Runde · ' + name + ' hat die letzte Karte aufgedeckt · jeder hat noch einen Zug';
+  if (ev.type === 'lastRound') return 'Letzte Runde · jeder hat noch einen Zug';
   if (ev.type === 'roundEnd') return 'Runde ' + String(v.roundNumber) + ' gewertet';
   if (ev.type === 'auto') return 'Offline-Zug für ' + name;
   return '';
@@ -1353,7 +1353,7 @@ function renderStatusbar(v: GameView, newEvents: GameEvent[]): void {
   const hostName = host ? host.name : '';
   const rightHtml =
     '<span class="status-code">' + iconSvg('qr') + '<span>Code</span><b>' + esc(v.roomCode) + '</b></span>' +
-    (hostName ? '<span class="status-host">Host <b>' + esc(hostName) + '</b> · steuert am Handy</span>' : '');
+    (hostName ? '<span class="status-host">Host <b>' + esc(hostName) + '</b></span>' : '');
   if (statusRight.innerHTML !== rightHtml) statusRight.innerHTML = rightHtml;
 }
 
@@ -1452,7 +1452,7 @@ function buildRoundResultHtml(v: GameView): string {
     (ender ? esc(ender.name) + ' hat die Runde beendet' : '') +
     '</div></div>' +
     '<div class="score-rows">' + rows + '</div>' +
-    '<div class="result-foot"><span class="result-foot-dot"></span>Weiter am Handy: <b>' + esc(host ? host.name : 'Host') + '</b> startet die nächste Runde.</div>' +
+    '<div class="result-foot"><span class="result-foot-dot"></span><b>' + esc(host ? host.name : 'Host') + '</b> startet die nächste Runde</div>' +
     '</div>'
   );
 }
@@ -1528,7 +1528,7 @@ function buildGameOverHtml(v: GameView): string {
     '<div class="history-scroll"><table class="history-table"><thead>' + head + '</thead><tbody>' + body + '</tbody></table></div>' +
     '</div>' +
     '</div>' +
-    '<div class="result-foot"><span class="result-foot-dot"></span>Neues Spiel am Handy: <b>' + esc(host ? host.name : 'Host') + '</b> startet eine neue Partie.</div>' +
+    '<div class="result-foot"><span class="result-foot-dot"></span><b>' + esc(host ? host.name : 'Host') + '</b> startet ein neues Spiel</div>' +
     '</div>'
   );
 }
@@ -1685,21 +1685,46 @@ function syncResultOverlay(v: GameView): void {
 // Connection overlay
 // ---------------------------------------------------------------------------
 
+function linkStateText(state: string, error: string, attempt: number): string {
+  if (state === 'ready') return 'verbunden';
+  if (state === 'lost') return (error || 'nicht erreichbar') + (attempt > 1 ? ' · Versuch ' + String(attempt) : '');
+  return attempt > 1 ? 'Versuch ' + String(attempt) : 'wird verbunden';
+}
+
 function renderConnectOverlay(): void {
+  const info = hostLinks;
+  const relayState = info ? info.relay : 'connecting';
+  const peerState = info ? info.peerjs : 'connecting';
+  const relayText = linkStateText(relayState, info ? info.relayError : '', info ? info.relayAttempt : 0);
+  const peerText = linkStateText(peerState, info ? info.peerjsError : '', info ? info.peerjsAttempt : 0);
+  let sub = 'Verbindung wird aufgebaut.';
+  if (relayState === 'lost' && peerState === 'lost') sub = 'Keine Verbindung. Neuer Versuch läuft automatisch.';
+  else if (relayState === 'lost' && peerState === 'connecting') sub = 'Relay nicht erreichbar. Direktverbindung läuft.';
+  else if (peerState === 'lost' && relayState === 'connecting') sub = 'Direktverbindung nicht verfügbar. Relay läuft.';
   connectOverlay.innerHTML =
     '<div class="connect-card">' +
     brandMarkHtml() +
     '<h2 class="connect-title">Tisch wird vorbereitet</h2>' +
-    '<p class="connect-sub">Verbinde …</p>' +
+    '<div class="connect-links">' +
+    '<div class="connect-link" data-state="' + relayState + '"><span class="connect-dot"></span><span class="connect-name">Relay</span><span class="connect-state">' + esc(relayText) + '</span></div>' +
+    '<div class="connect-link" data-state="' + peerState + '"><span class="connect-dot"></span><span class="connect-name">Direkt</span><span class="connect-state">' + esc(peerText) + '</span></div>' +
+    '</div>' +
+    '<p class="connect-sub">' + esc(sub) + '</p>' +
     '</div>';
 }
 
 function updateConnectOverlay(): void {
   const show = hostStatus !== 'ready' && !!view && view.phase === 'lobby' && view.players.length === 0;
   if (show) {
-    if (connectOverlay.hasAttribute('hidden')) renderConnectOverlay();
+    const info = hostLinks;
+    const sig = info ? [info.relay, info.peerjs, info.relayAttempt, info.peerjsAttempt, info.relayError, info.peerjsError].join('|') : '';
+    if (connectOverlay.hasAttribute('hidden') || sig !== connectSig) {
+      connectSig = sig;
+      renderConnectOverlay();
+    }
     showEl(connectOverlay, true);
   } else {
+    connectSig = '';
     showEl(connectOverlay, false);
   }
 }
@@ -1736,7 +1761,7 @@ function processEventEffects(v: GameView, newEvents: GameEvent[], isLobby: boole
       playSfx('place');
       playSfx('flip');
     } else if (ev.type === 'hiloPending') {
-      showBanner('HILO!', name + ' wählt die Richtung am Handy', 5200);
+      showBanner('HiLo', name + ' wählt die Richtung', 5200);
       playSfx('hiloChoice');
       say('hilochoice', { priority: 2 });
     } else if (ev.type === 'hilo') {
@@ -1744,8 +1769,8 @@ function processEventEffects(v: GameView, newEvents: GameEvent[], isLobby: boole
       if (!ev.final && !hiloAnnounced[pid]) {
         hiloAnnounced[pid] = true;
         const n = ev.cards ? ev.cards.length : (ev.cells ? ev.cells.length : 3);
-        const slide = ev.direction === 'left' ? 'seitlich zusammengeschoben' : 'nach oben zusammengeschoben';
-        showBanner('HILO!', name + ' räumt ' + String(n) + ' Karten ab · ' + slide, 2800);
+        const slide = ev.direction === 'left' ? 'seitlich geschoben' : 'nach oben geschoben';
+        showBanner('HiLo', name + ' räumt ' + String(n) + ' Karten ab · ' + slide, 2800);
         playSfx('hilo');
         say('hilo', { name: name, speech: name + ' hat ein HiLo! Drei gleiche Farben!', priority: 2 });
       }
@@ -1790,6 +1815,8 @@ function applyView(next: GameView): void {
   lastEventSeq = next.eventSeq;
 
   const isLobby = next.phase === 'lobby';
+  if (isLobby) document.body.classList.add('is-lobby-phase');
+  else document.body.classList.remove('is-lobby-phase');
   showEl(lobbyScreen, isLobby);
   showEl(gameScreen, !isLobby);
   showEl(feltLogo, !isLobby);
@@ -1845,9 +1872,14 @@ function initHost(): void {
       const before = hostStatus;
       hostStatus = status;
       updateConnectOverlay();
-      if (status === 'signaling-lost' && before === 'ready') {
-        showToast('Vermittlungsserver getrennt. Bestehende Verbindungen laufen weiter.');
+      if (status === 'signaling-lost' && before !== 'signaling-lost') {
+        showToast('Verbindung getrennt. Neuer Versuch läuft.');
       }
+    },
+    onLinks: function (info: HostLinkInfo): void {
+      hostLinks = info;
+      updateConnectOverlay();
+      renderDebug();
     },
     onError: function (message: string): void {
       showToast(message);
@@ -1862,6 +1894,7 @@ function renderDebug(): void {
     getView: function () { return view; },
     getRoomCode: function () { return roomCode; },
     getHostStatus: function () { return hostStatus; },
+    getLinks: function () { return hostLinks; },
     host: host,
     cardHtml: cardHtml,
     sfx: sfx,

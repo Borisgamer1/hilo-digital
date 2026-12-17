@@ -119,7 +119,7 @@ export function getPeerOptions(): PeerOptions {
   let i = 0;
   for (i = 0; i < extra.length; i++) iceServers.push(extra[i]);
   const defaults: PeerOptions = {
-    debug: 1,
+    debug: 0,
     host: '0.peerjs.com',
     port: 443,
     path: '/',
@@ -133,7 +133,7 @@ export function getPeerOptions(): PeerOptions {
   const custom = w && w.HILO_PEER_CONFIG ? w.HILO_PEER_CONFIG : null;
   if (!custom) return defaults;
   return {
-    debug: 1,
+    debug: 0,
     host: custom.host || defaults.host,
     port: custom.port || defaults.port,
     path: custom.path || defaults.path,
@@ -171,7 +171,8 @@ export type HostCommand =
   | 'autoReveal'
   | 'autoPlay'
   | 'autoHilo'
-  | 'removePlayer';
+  | 'removePlayer'
+  | 'addBot';
 
 /** Sent by the host phone (first joined player) to control the TV host. */
 export interface HostCommandMessage {

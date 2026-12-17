@@ -11,6 +11,15 @@ import {
   shuffle,
 } from '../src/shared/cards';
 import {
+  DEFAULT_RELAY_BASE,
+  getRelayBase,
+  isHostSlug,
+  normalizeRelayBase,
+  relayDisabled,
+  relayNamespace,
+  relayRoomUrl,
+} from '../src/shared/relay';
+import {
   DEFAULT_STUN_URLS,
   ROOM_ALPHABET,
   buildJoinUrl,
@@ -143,6 +152,27 @@ describe('room codes, join links and protocol helpers', () => {
     expect(parseRoomFromQuery('?foo=1&room=AB2CD&bar=2')).toBe('AB2CD');
     expect(parseRoomFromQuery('?room=ab%2Dcd')).toBe('ABCD');
     expect(parseRoomFromQuery('')).toBe('');
+  });
+});
+
+describe('WebSocket relay helpers', () => {
+  it('builds lowercase room namespaces and wss room URLs', () => {
+    expect(relayNamespace('k7m4p')).toBe('hilo-v2-k7m4p');
+    expect(relayNamespace(' K7M4P ')).toBe('hilo-v2-k7m4p');
+    expect(relayRoomUrl('K7M4P', DEFAULT_RELAY_BASE)).toBe('wss://relay.open-rooms.dev/rooms/hilo-v2-k7m4p');
+    expect(relayRoomUrl('K7M4P', 'https://relay.example/')).toBe('wss://relay.example/rooms/hilo-v2-k7m4p');
+  });
+
+  it('normalises override bases and recognises host slugs', () => {
+    expect(normalizeRelayBase('https://relay.example///')).toBe('wss://relay.example');
+    expect(normalizeRelayBase('http://localhost:8787/')).toBe('ws://localhost:8787');
+    expect(getRelayBase()).toBe(DEFAULT_RELAY_BASE);
+    expect(withWindow({ HILO_RELAY_URL: 'https://relay.example/' }, () => getRelayBase())).toBe('wss://relay.example');
+    expect(isHostSlug('tv-abc123')).toBe(true);
+    expect(isHostSlug('ph-abc123')).toBe(false);
+    expect(isHostSlug(null)).toBe(false);
+    expect(withWindow(undefined, () => relayDisabled())).toBe(false);
+    expect(withWindow({ HILO_DISABLE_RELAY: true }, () => relayDisabled())).toBe(true);
   });
 });
 

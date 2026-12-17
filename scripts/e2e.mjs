@@ -1,4 +1,5 @@
-// End-to-end test: one TV (host) and three phones over the real PeerJS cloud.
+// End-to-end test: TV host + phones over the WebSocket relay (no TURN), bots,
+// a WebRTC-free relay run and the PeerJS fallback with a local TURN relay.
 // Usage: node scripts/e2e.mjs [--headed]
 // Screenshots land in artifacts/screenshots/ for visual review.
 
@@ -8,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { createStaticServer, listen } from './serve-lib.mjs';
 import { startTurnRelay } from './turn-relay.mjs';
+import { runExtraScenarios } from './e2e-scenarios.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const dist = path.join(root, 'dist');
@@ -162,7 +164,34 @@ async function playRound(tv, phonesById, options) {
     if (v.phase !== 'playing') break;
     if (turns >= maxTurns) throw new Error('Runde nach ' + maxTurns + ' Zügen nicht beendet');
     const curId = v.currentPlayerId;
+    const curPlayer = v.players.find((p) => p.id === curId);
     const phone = phonesById[curId];
+    if (!phone) {
+      // A bot's turn: no phone drives it. Wait until the TV host moves on.
+      assert(!!curPlayer && curPlayer.isBot, 'Nur Bots spielen ohne Handy (Spieler ' + curId + ')');
+      const botStarted = Date.now();
+      await tv.waitForFunction(
+        (arg) => {
+          const h = window.__HILO_TV__;
+          const nv = h && h.getView();
+          if (!nv) return false;
+          if (nv.phase !== 'playing') return true;
+          return nv.currentPlayerId !== arg.id;
+        },
+        { id: curId },
+        { timeout: 20000 }
+      );
+      const botMs = Date.now() - botStarted;
+      const botStats = options && options.botStats;
+      if (botStats) {
+        botStats.turns += 1;
+        botStats.maxMs = Math.max(botStats.maxMs || 0, botMs);
+        botStats.totalMs = (botStats.totalMs || 0) + botMs;
+      }
+      turns++;
+      if (options && typeof options.stopAfter === 'number' && turns >= options.stopAfter) break;
+      continue;
+    }
     assert(!!phone, 'Handy für aktuellen Spieler ' + curId + ' vorhanden');
     await phone.waitForFunction(
       (currentId) => {
@@ -258,14 +287,27 @@ async function main() {
     await new Promise((resolve) => server.close(resolve));
     throw e;
   }
-  console.log('  TURN-Testrelay: ' + relay.url);
-  const makeContext = async (options) => {
+  console.log('  TURN-Testrelay (nur für den PeerJS-Fallback): ' + relay.url);
+  const makeContext = async (options, init) => {
+    const cfg = init || {};
     const ctx = await browser.newContext(options);
     await ctx.addInitScript(
-      (cfg) => {
-        window.HILO_ICE_SERVERS = [{ urls: cfg.url, username: cfg.username, credential: cfg.credential }];
+      (c) => {
+        if (c.relayDisabled) window.HILO_DISABLE_RELAY = true;
+        if (c.turn) window.HILO_ICE_SERVERS = [{ urls: c.url, username: c.username, credential: c.credential }];
+        if (c.noWebrtc) {
+          try { Object.defineProperty(window, 'RTCPeerConnection', { value: undefined, configurable: true }); } catch (e) { /* ignore */ }
+          try { Object.defineProperty(window, 'webkitRTCPeerConnection', { value: undefined, configurable: true }); } catch (e) { /* ignore */ }
+        }
       },
-      { url: relay.url, username: relay.username, credential: relay.credential }
+      {
+        url: relay.url,
+        username: relay.username,
+        credential: relay.credential,
+        relayDisabled: !!cfg.relayDisabled,
+        turn: !!cfg.turn,
+        noWebrtc: !!cfg.noWebrtc,
+      }
     );
     return ctx;
   };
@@ -276,6 +318,46 @@ async function main() {
       if (msg.type() === 'error') errors.push(label + ' console: ' + msg.text());
     });
   };
+  const phoneOptions = { viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, locale: 'de-DE' };
+  const openTv = async (init, label) => {
+    const ctx = await makeContext({ viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 1, locale: 'de-DE' }, init);
+    const page = await ctx.newPage();
+    attachErrors(page, label);
+    await page.goto(BASE + '/');
+    await page.waitForSelector('#lobbyTicket .ticket-head');
+    await page.waitForFunction(
+      () => {
+        const h = window.__HILO_TV__;
+        return !!(h && h.getHostStatus() === 'ready' && h.getRoomCode() && h.getRoomCode().length === 5);
+      },
+      null,
+      { timeout: 45000 }
+    );
+    const code = await page.evaluate(() => window.__HILO_TV__.getRoomCode());
+    return { ctx, page, code };
+  };
+  const openPhone = async (init, label) => {
+    const ctx = await makeContext(phoneOptions, init);
+    const page = await ctx.newPage();
+    attachErrors(page, label);
+    await page.goto(BASE + '/join.html');
+    await page.waitForSelector('#joinForm');
+    return { ctx, page };
+  };
+  const joinForm = async (page, code, name) => {
+    await page.fill('#roomInput', code);
+    await page.fill('#nameInput', name);
+    await page.click('#joinBtn');
+    await page.waitForFunction(
+      () => {
+        const h = window.__HILO_PHONE__;
+        const v = h && h.getView();
+        return !!(h && h.isJoined() && v && v.phase === 'lobby');
+      },
+      null,
+      { timeout: 45000 }
+    );
+  };
 
   const tvCtx = await makeContext({ viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 1, locale: 'de-DE' });
   const phoneCtxs = [];
@@ -284,7 +366,7 @@ async function main() {
   const phonePages = [];
 
   try {
-    step('TV laden und PeerJS-Host öffnen');
+    step('TV laden und Host öffnen (WebSocket-Relay und PeerJS parallel)');
     await tv.goto(BASE + '/');
     await tv.waitForSelector('#lobbyTicket .ticket-head');
     await tv.waitForFunction(() => {
@@ -319,9 +401,11 @@ async function main() {
     await phonePages[0].goto(BASE + '/join.html');
     await phonePages[0].waitForSelector('#joinForm');
     await shot(phonePages[0], '02-phone-join.png');
+    const joinStart = Date.now();
     await joinByForm(phonePages[0], code, names[0]);
     await joinByLink(phonePages[1], code, names[1]);
     await joinByForm(phonePages[2], code, names[2]);
+    const joinMs = Date.now() - joinStart;
 
     await tv.waitForFunction(() => {
       const v = window.__HILO_TV__.getView();
@@ -343,9 +427,13 @@ async function main() {
     await tv.waitForTimeout(500);
     await shot(tv, '03-tv-lobby-full.png');
     await shot(phonePages[0], '04-phone-lobby.png');
-    assert(relay.stats.allocations >= 2, 'Chromium nutzt den TURN-Relay (' + relay.stats.allocations + ' Allocations)');
-    assert(relay.stats.sends > 0, 'Daten laufen über den TURN-Relay (' + relay.stats.sends + ' Pakete)');
-    ok('mDNS an: Verbindung über TURN-Testrelay (Allocations ' + relay.stats.allocations + ', Pakete ' + relay.stats.sends + ')');
+    const transports = [];
+    for (let i = 0; i < 3; i++) transports.push(await phonePages[i].evaluate(() => window.__HILO_PHONE__.getTransport()));
+    assert(transports.every((t) => t === 'relay'), 'Alle Handys verbinden über das WebSocket-Relay (' + transports.join(',') + ')');
+    const tvLinks = await tv.evaluate(() => window.__HILO_TV__.getLinks());
+    assert(tvLinks.relay === 'ready', 'TV-Relay ist verbunden (' + JSON.stringify(tvLinks) + ')');
+    assert(relay.stats.allocations === 0, 'Kein TURN-Relay nötig (' + relay.stats.allocations + ' Allocations)');
+    ok('Chromium: 3 Handys über WebSocket-Relay ohne TURN in ' + joinMs + ' ms (TV-Relay ' + tvLinks.relay + ', TURN-Allocations ' + relay.stats.allocations + ')');
 
     const selfIds = [];
     for (let i = 0; i < 3; i++) selfIds.push(await phonePages[i].evaluate(() => window.__HILO_PHONE__.getSelfId()));
@@ -735,6 +823,8 @@ async function main() {
       return !!(p && p.grid[2].state === 'empty' && p.grid[5].state === 'empty' && p.grid[8].state === 'empty' && p.grid[0].state !== 'empty');
     }, diagCurId, { timeout: 15000 });
     await shot(diagPhone, '18-phone-after-hilo.png');
+
+    await runExtraScenarios({ makeContext, attachErrors, openTv, openPhone, joinForm, tvView, phoneView, waitTvPhase, waitPhonePhase, revealInitial, playRound, shot, ok, step, assert, relay, turnRelay: relay });
 
     step('Konsolenfehler prüfen');
     if (errors.length > 0) {

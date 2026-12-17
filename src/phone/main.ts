@@ -15,6 +15,12 @@ import {
 } from '../shared/protocol';
 import { GameEvent, MAX_NAME_LENGTH } from '../shared/engine';
 import { createSfx, SfxName, SfxPlayer } from '../shared/sfx';
+import {
+  RelayConnection,
+  createRelayConnection,
+  randomSlugPart,
+  relayDisabled,
+} from '../shared/relay';
 
 // ---------------------------------------------------------------------------
 // DOM handles
@@ -34,6 +40,7 @@ const joinForm = byId<HTMLFormElement>('joinForm');
 const roomInput = byId<HTMLInputElement>('roomInput');
 const nameInput = byId<HTMLInputElement>('nameInput');
 const joinError = byId<HTMLElement>('joinError');
+const joinStatus = byId<HTMLElement>('joinStatus');
 const joinBtn = byId<HTMLButtonElement>('joinBtn');
 
 const gameScreen = byId<HTMLElement>('gameScreen');
@@ -83,11 +90,20 @@ interface CellRef {
   timer: number | null;
 }
 
+interface ActiveConn {
+  open: boolean;
+  transport: 'relay' | 'peerjs';
+  send(msg: any): void;
+  close(): void;
+}
+
 const SESSION_KEY = 'hilo.session.v1';
 const JOIN_MAX_ATTEMPTS = 3;
-const JOIN_ATTEMPT_TIMEOUT = 12000;
-const JOIN_RETRY_PAUSE = 1200;
-const RESUME_ATTEMPT_TIMEOUT = 9000;
+const JOIN_ATTEMPT_TIMEOUT = 6500;
+const JOIN_RETRY_PAUSE = 900;
+const RESUME_ATTEMPT_TIMEOUT = 8000;
+const RELAY_HEAD_START = 1800;
+const RELAY_HOST_WAIT = 1600;
 
 let view: GameView | null = null;
 let selfId: string | null = null;
@@ -97,7 +113,10 @@ let pendingJoin: PendingJoin | null = null;
 let session: StoredSession | null = null;
 
 let peer: any = null;
-let conn: any = null;
+let conn: ActiveConn | null = null;
+let relay: RelayConnection | null = null;
+let activeTransport: 'relay' | 'peerjs' | null = null;
+let joinProgress = '';
 let gen = 0;
 let joinTimer: number | null = null;
 let joinRetryTimer: number | null = null;
@@ -278,6 +297,22 @@ function setJoinError(message: string): void {
   }
 }
 
+function renderJoinStatus(): void {
+  const show = connState === 'connecting' && !!joinProgress;
+  if (show) {
+    joinStatus.hidden = false;
+    joinStatus.textContent = joinProgress;
+  } else {
+    joinStatus.hidden = true;
+    joinStatus.textContent = '';
+  }
+}
+
+function setJoinProgress(text: string): void {
+  joinProgress = text;
+  renderJoinStatus();
+}
+
 function clearLockTimer(): void {
   if (lockTimer) {
     window.clearTimeout(lockTimer);
@@ -350,7 +385,7 @@ function renderJoinScreen(): void {
   document.body.classList.remove('has-sheet');
   const busy = connState === 'connecting';
   joinBtn.disabled = busy;
-  joinBtn.textContent = busy ? 'Verbinde …' : 'Platz nehmen';
+  joinBtn.textContent = busy ? 'Verbinde…' : (joinErrorText ? 'Erneut versuchen' : 'Platz nehmen');
   if (joinErrorText) {
     joinError.hidden = false;
     joinError.textContent = joinErrorText;
@@ -358,6 +393,7 @@ function renderJoinScreen(): void {
     joinError.hidden = true;
     joinError.textContent = '';
   }
+  renderJoinStatus();
 }
 
 function startJoin(room: string, name: string, resume?: { playerId: string; resumeToken: string }): void {
@@ -369,6 +405,7 @@ function startJoin(room: string, name: string, resume?: { playerId: string; resu
   joinAttempt = 1;
   lastJoinAttempts = 0;
   joinErrorText = '';
+  joinProgress = 'Verbinde…';
   renderJoinScreen();
   openConnection('join');
 }
@@ -388,6 +425,7 @@ function failJoin(message: string): void {
   connState = 'idle';
   joinAttempt = 0;
   pendingJoin = null;
+  joinProgress = '';
   clearSheetTimer();
   if (room) roomInput.value = room;
   if (name) nameInput.value = name;
@@ -401,6 +439,8 @@ function retryOrFailJoin(message: string): void {
   if (joinAttempt < JOIN_MAX_ATTEMPTS) {
     joinAttempt += 1;
     destroyConnection();
+    joinProgress = 'Versuch ' + String(joinAttempt) + ' von ' + String(JOIN_MAX_ATTEMPTS) + '…';
+    renderJoinStatus();
     joinRetryTimer = window.setTimeout(function () {
       joinRetryTimer = null;
       if (joined || !pendingJoin || connState !== 'connecting') return;
@@ -426,14 +466,15 @@ function handleRejected(msg: any): void {
   connState = 'idle';
   joinAttempt = 0;
   pendingJoin = null;
+  joinProgress = '';
   if (room) roomInput.value = room;
   if (name) nameInput.value = name;
   const code = msg && msg.code ? String(msg.code) : '';
-  if (code === 'session_expired') joinErrorText = 'Platz neu belegen.';
-  else if (code === 'in_progress') joinErrorText = 'Spiel läuft schon.';
-  else if (code === 'room_full') joinErrorText = 'Tisch ist voll.';
-  else if (code === 'name_taken') joinErrorText = 'Name ist vergeben.';
-  else joinErrorText = msg.message || 'Beitritt nicht möglich.';
+  if (code === 'session_expired') joinErrorText = 'Platz neu belegen';
+  else if (code === 'in_progress') joinErrorText = 'Spiel läuft schon';
+  else if (code === 'room_full') joinErrorText = 'Tisch ist voll';
+  else if (code === 'name_taken') joinErrorText = 'Name ist vergeben';
+  else joinErrorText = msg.message || 'Beitritt nicht möglich';
   renderJoinScreen();
 }
 
@@ -478,6 +519,8 @@ function handleWelcome(msg: any): void {
   hiloCompacting = false;
   lobbySig = '';
   joinErrorText = '';
+  joinProgress = '';
+  renderJoinStatus();
   updateUrlRoom(room);
   renderAll();
   if (wasReconnect && msg.resumed) showToast('Wieder verbunden');
@@ -486,6 +529,15 @@ function handleWelcome(msg: any): void {
 // ---------------------------------------------------------------------------
 // Connection
 // ---------------------------------------------------------------------------
+
+function relayReasonMessage(reason: string): string {
+  if (reason === 'timeout') return 'Relay antwortet nicht.';
+  if (reason === 'slug_taken') return 'Relay-Kennung belegt.';
+  if (reason === 'room_full') return 'Tisch ist voll';
+  if (reason === 'unsupported') return 'Browser nicht unterstützt.';
+  if (reason === 'room_locked' || reason === 'invalid_namespace' || reason === 'reserved_namespace') return 'Tisch nicht gefunden';
+  return 'Relay nicht erreichbar.';
+}
 
 function destroyConnection(): void {
   gen += 1;
@@ -500,8 +552,12 @@ function destroyConnection(): void {
   const c = conn;
   conn = null;
   if (c) {
-    try { c.removeAllListeners(); } catch (e) { /* ignore */ }
     try { c.close(); } catch (e) { /* ignore */ }
+  }
+  const r = relay;
+  relay = null;
+  if (r) {
+    try { r.close(); } catch (e) { /* ignore */ }
   }
   const p = peer;
   peer = null;
@@ -509,8 +565,15 @@ function destroyConnection(): void {
     try { p.removeAllListeners(); } catch (e) { /* ignore */ }
     try { p.destroy(); } catch (e) { /* ignore */ }
   }
+  activeTransport = null;
 }
 
+/**
+ * Opens the fastest working path to the TV: the WebSocket relay first (no
+ * NAT/TURN issues), with PeerJS/WebRTC started in parallel after a short head
+ * start (or right away when the relay fails). The first route that finds the
+ * table sends the join; the other route is closed before it can join twice.
+ */
 function openConnection(kind: 'join' | 'resume'): void {
   destroyConnection();
   const myGen = ++gen;
@@ -519,85 +582,336 @@ function openConnection(kind: 'join' | 'resume'): void {
     if (kind === 'join') failJoin('Code fehlt.');
     return;
   }
-  let p: any;
-  try {
-    p = new Peer(undefined, getPeerOptions());
-  } catch (e) {
-    if (kind === 'join') failJoin('Verbindung fehlgeschlagen.');
-    else scheduleReconnect();
-    return;
+
+  let chosen = false;
+  let peerStarted = false;
+  let peerDone = false;
+  let relayDone = false;
+  let relayHost: string | null = null;
+  let peerMessage = '';
+  let relayMessage = '';
+  let relayObj: RelayConnection | null = null;
+  let peerObj: any = null;
+  let peerData: any = null;
+  let peerStartTimer: number | null = null;
+  let hostWaitTimer: number | null = null;
+
+  function clearTimers(): void {
+    if (peerStartTimer !== null) {
+      window.clearTimeout(peerStartTimer);
+      peerStartTimer = null;
+    }
+    if (hostWaitTimer !== null) {
+      window.clearTimeout(hostWaitTimer);
+      hostWaitTimer = null;
+    }
   }
-  peer = p;
-  joinTimer = window.setTimeout(function () {
-    joinTimer = null;
-    if (myGen !== gen) return;
+
+  function closePeerSide(): void {
+    if (peerStartTimer !== null) {
+      window.clearTimeout(peerStartTimer);
+      peerStartTimer = null;
+    }
+    const c = peerData;
+    peerData = null;
+    if (c) {
+      try { c.removeAllListeners(); } catch (e) { /* ignore */ }
+      try { c.close(); } catch (e) { /* ignore */ }
+    }
+    const p = peerObj;
+    peerObj = null;
+    if (p) {
+      try { p.removeAllListeners(); } catch (e) { /* ignore */ }
+      try { p.destroy(); } catch (e) { /* ignore */ }
+    }
+    if (peer === p) peer = null;
+  }
+
+  function closeRelaySide(): void {
+    if (hostWaitTimer !== null) {
+      window.clearTimeout(hostWaitTimer);
+      hostWaitTimer = null;
+    }
+    const r = relayObj;
+    relayObj = null;
+    if (r) {
+      try { r.close(); } catch (e) { /* ignore */ }
+    }
+    if (relay === r) relay = null;
+  }
+
+  function failAttempt(message: string): void {
+    if (myGen !== gen || chosen) return;
+    clearTimers();
+    closePeerSide();
+    closeRelaySide();
     if (kind === 'join') {
-      retryOrFailJoin('Tisch antwortet nicht.');
+      retryOrFailJoin(message);
     } else {
       destroyConnection();
       scheduleReconnect();
     }
-  }, kind === 'resume' ? RESUME_ATTEMPT_TIMEOUT : JOIN_ATTEMPT_TIMEOUT);
+  }
 
-  p.on('open', function () {
+  function maybeFailAfterBothDead(): void {
+    if (myGen !== gen || chosen) return;
+    if (relayDone && peerDone) failAttempt(peerMessage || relayMessage || 'Verbindung fehlgeschlagen.');
+  }
+
+  function sendJoin(active: ActiveConn): void {
     if (myGen !== gen) return;
-    let c: any;
+    let msg: any = null;
+    if (kind === 'resume' && session) {
+      msg = { t: 'join', name: session.name, playerId: session.playerId, resumeToken: session.resumeToken };
+    } else if (pendingJoin) {
+      msg = { t: 'join', name: pendingJoin.name };
+      if (pendingJoin.resume) {
+        msg.playerId = pendingJoin.resume.playerId;
+        msg.resumeToken = pendingJoin.resume.resumeToken;
+      }
+    }
+    if (!msg) return;
     try {
-      c = p.connect(peerIdForRoom(room), { reliable: true, serialization: 'json' });
+      active.send(msg);
     } catch (e) {
       if (kind === 'join') retryOrFailJoin('Verbindung fehlgeschlagen.');
       else {
         destroyConnection();
         scheduleReconnect();
       }
-      return;
     }
-    conn = c;
-    c.on('open', function () {
-      if (myGen !== gen) return;
-      let msg: any = null;
-      if (kind === 'resume' && session) {
-        msg = { t: 'join', name: session.name, playerId: session.playerId, resumeToken: session.resumeToken };
-      } else if (pendingJoin) {
-        msg = { t: 'join', name: pendingJoin.name };
-        if (pendingJoin.resume) {
-          msg.playerId = pendingJoin.resume.playerId;
-          msg.resumeToken = pendingJoin.resume.resumeToken;
-        }
-      }
-      if (!msg) return;
-      try {
-        c.send(msg);
-      } catch (e) {
-        if (kind === 'join') retryOrFailJoin('Verbindung fehlgeschlagen.');
-        else {
-          destroyConnection();
-          scheduleReconnect();
-        }
-      }
-    });
+  }
+
+  function useRelay(r: RelayConnection): void {
+    if (myGen !== gen || chosen) return;
+    chosen = true;
+    clearTimers();
+    closePeerSide();
+    activeTransport = 'relay';
+    if (joinProgress) setJoinProgress('');
+    const active: ActiveConn = {
+      open: true,
+      transport: 'relay',
+      send: function (msg: any): void {
+        if (!active.open) return;
+        if (relayHost && r.isOpen()) r.sendTo(relayHost, msg);
+      },
+      close: function (): void {
+        active.open = false;
+        r.close();
+      },
+    };
+    conn = active;
+    sendJoin(active);
+  }
+
+  function usePeer(p: any, c: any): void {
+    if (myGen !== gen || chosen) return;
+    chosen = true;
+    clearTimers();
+    closeRelaySide();
+    activeTransport = 'peerjs';
+    if (joinProgress) setJoinProgress('');
+    const active: ActiveConn = {
+      open: true,
+      transport: 'peerjs',
+      send: function (msg: any): void {
+        if (active.open && c.open) c.send(msg);
+      },
+      close: function (): void {
+        active.open = false;
+        try { c.close(); } catch (e) { /* ignore */ }
+        try { p.destroy(); } catch (e) { /* ignore */ }
+      },
+    };
+    conn = active;
     c.on('data', function (raw: any) {
       if (myGen !== gen) return;
       handleMessage(safeParseMessage(raw));
     });
     c.on('close', function () {
-      if (myGen !== gen) return;
+      if (myGen !== gen || conn !== active) return;
+      active.open = false;
       onConnectionLost(kind);
     });
     c.on('error', function () {
-      if (myGen !== gen) return;
+      if (myGen !== gen || conn !== active) return;
+      active.open = false;
       onConnectionLost(kind);
     });
-  });
+    sendJoin(active);
+  }
 
-  p.on('error', function (err: any) {
+  function startPeer(): void {
+    if (myGen !== gen || chosen || peerStarted) return;
+    peerStarted = true;
+    if (peerStartTimer !== null) {
+      window.clearTimeout(peerStartTimer);
+      peerStartTimer = null;
+    }
+    if (!chosen) {
+      joinProgress = 'Direktverbindung…';
+      renderJoinStatus();
+    }
+    let p: any;
+    try {
+      p = new Peer(undefined, getPeerOptions());
+    } catch (e) {
+      peerDone = true;
+      peerMessage = 'Direktverbindung nicht verfügbar.';
+      maybeFailAfterBothDead();
+      return;
+    }
+    peerObj = p;
+    peer = p;
+
+    function peerFailed(message: string, type?: string): void {
+      if (myGen !== gen || chosen) return;
+      peerDone = true;
+      peerMessage = message;
+      closePeerSide();
+      if (type === 'peer-unavailable' && !chosen && !relayHost) {
+        // No table on PeerJS and none found on the relay: fail fast instead of waiting.
+        relayDone = true;
+        if (!relayMessage) relayMessage = 'Tisch nicht gefunden';
+        closeRelaySide();
+      }
+      maybeFailAfterBothDead();
+    }
+
+    p.on('open', function () {
+      if (myGen !== gen || chosen || peerObj !== p) return;
+      let c: any;
+      try {
+        c = p.connect(peerIdForRoom(room), { reliable: true, serialization: 'json' });
+      } catch (e) {
+        peerFailed('Verbindung fehlgeschlagen.');
+        return;
+      }
+      peerData = c;
+      c.on('open', function () {
+        if (myGen !== gen || chosen || peerData !== c) return;
+        usePeer(p, c);
+      });
+      c.on('error', function () {
+        if (myGen !== gen || chosen) return;
+        peerFailed('Verbindung fehlgeschlagen.');
+      });
+      c.on('close', function () {
+        if (myGen !== gen || chosen) return;
+        peerFailed('Verbindung abgebrochen.');
+      });
+    });
+    p.on('error', function (err: any) {
+      if (myGen !== gen || chosen || peerObj !== p) return;
+      const type = err && err.type ? String(err.type) : '';
+      if (type === 'browser-incompatible') peerFailed('Browser nicht unterstützt.', type);
+      else if (type === 'peer-unavailable') peerFailed('Tisch nicht gefunden', type);
+      else if (type === 'network' || type === 'server-error' || type === 'socket-error' || type === 'socket-closed' || type === 'unavailable-id') {
+        peerFailed('Server nicht erreichbar.', type);
+      } else peerFailed('Verbindung fehlgeschlagen.', type);
+    });
+    p.on('close', function () {
+      if (myGen !== gen || chosen || peerObj !== p) return;
+      peerFailed('Verbindung abgebrochen.');
+    });
+  }
+
+  function startRelay(): void {
+    if (myGen !== gen || chosen) return;
+    if (relayDisabled()) {
+      relayDone = true;
+      relayMessage = 'Relay deaktiviert.';
+      startPeer();
+      return;
+    }
+    let r: RelayConnection;
+    try {
+      r = createRelayConnection({
+        room: room,
+        slug: 'ph-' + randomSlugPart(6),
+        role: 'client',
+        onOpen: function (info) {
+          if (myGen !== gen || chosen) return;
+          relayHost = info.hostSlug;
+          if (relayHost) {
+            useRelay(r);
+            return;
+          }
+          setJoinProgress('Warte auf den Tisch…');
+          if (hostWaitTimer !== null) window.clearTimeout(hostWaitTimer);
+          hostWaitTimer = window.setTimeout(function () {
+            hostWaitTimer = null;
+            if (myGen !== gen || chosen || relayHost) return;
+            relayDone = true;
+            relayMessage = 'Tisch nicht gefunden';
+            closeRelaySide();
+            startPeer();
+            maybeFailAfterBothDead();
+          }, RELAY_HOST_WAIT);
+        },
+        onHostChange: function (slug) {
+          if (myGen !== gen) return;
+          relayHost = slug;
+          if (!slug) {
+            if (chosen && conn && conn.transport === 'relay') onConnectionLost(kind);
+            return;
+          }
+          if (hostWaitTimer !== null) {
+            window.clearTimeout(hostWaitTimer);
+            hostWaitTimer = null;
+          }
+          if (!chosen) useRelay(r);
+        },
+        onMessage: function (_from, payload) {
+          if (myGen !== gen) return;
+          handleMessage(payload);
+        },
+        onClose: function (reason) {
+          if (myGen !== gen) return;
+          if (!chosen) {
+            relayDone = true;
+            relayMessage = relayReasonMessage(reason);
+            setJoinProgress(relayMessage);
+            closeRelaySide();
+            startPeer();
+            maybeFailAfterBothDead();
+          } else if (conn && conn.transport === 'relay') {
+            onConnectionLost(kind);
+          }
+        },
+      });
+    } catch (e) {
+      relayDone = true;
+      relayMessage = 'Relay nicht erreichbar.';
+      startPeer();
+      maybeFailAfterBothDead();
+      return;
+    }
+    relayObj = r;
+    relay = r;
+    // Relay normally answers in well under a second. Try PeerJS in parallel
+    // if it takes longer, so the first working route wins.
+    peerStartTimer = window.setTimeout(function () {
+      peerStartTimer = null;
+      if (myGen !== gen || chosen) return;
+      startPeer();
+    }, RELAY_HEAD_START);
+  }
+
+  joinTimer = window.setTimeout(function () {
+    joinTimer = null;
     if (myGen !== gen) return;
-    onPeerError(err, kind);
-  });
-  p.on('close', function () {
-    if (myGen !== gen) return;
-    onConnectionLost(kind);
-  });
+    const message = chosen ? 'Tisch antwortet nicht.' : (relayMessage || peerMessage || 'Tisch antwortet nicht.');
+    if (kind === 'join') {
+      retryOrFailJoin(message);
+    } else {
+      destroyConnection();
+      scheduleReconnect();
+    }
+  }, kind === 'resume' ? RESUME_ATTEMPT_TIMEOUT : JOIN_ATTEMPT_TIMEOUT);
+
+  startRelay();
 }
 
 function onConnectionLost(kind: 'join' | 'resume'): void {
@@ -613,24 +927,6 @@ function onConnectionLost(kind: 'join' | 'resume'): void {
     destroyConnection();
     scheduleReconnect();
   }
-}
-
-function onPeerError(err: any, kind: 'join' | 'resume'): void {
-  const type = err && err.type ? String(err.type) : '';
-  if (kind === 'join' && !joined) {
-    if (type === 'browser-incompatible') {
-      failJoin('Browser nicht unterstützt.');
-    } else if (type === 'peer-unavailable') {
-      retryOrFailJoin('Tisch nicht gefunden.');
-    } else if (type === 'network' || type === 'server-error' || type === 'socket-error' || type === 'socket-closed' || type === 'unavailable-id') {
-      retryOrFailJoin('Server nicht erreichbar.');
-    } else {
-      retryOrFailJoin('Verbindung fehlgeschlagen.');
-    }
-    return;
-  }
-  destroyConnection();
-  scheduleReconnect();
 }
 
 function handleLost(): void {
@@ -699,6 +995,7 @@ function leaveSeat(): void {
   actionLock = false;
   clearLockTimer();
   joinErrorText = '';
+  joinProgress = '';
   if (room) roomInput.value = room;
   if (name) nameInput.value = name;
   renderJoinScreen();
@@ -1247,7 +1544,6 @@ function handlePhoneEvents(prev: GameView | null, next: GameView, events: GameEv
       }
     } else if (ev.type === 'playStart') {
       if (isSelf) {
-        showToast('Du bist dran', 1700);
         playSfx('turn');
         vibrate(18);
       }
@@ -1274,11 +1570,9 @@ function handlePhoneEvents(prev: GameView | null, next: GameView, events: GameEv
     } else if (ev.type === 'hiloPending') {
       const mineNow = !!(next.pendingHilo && next.pendingHilo.playerId === selfNow);
       if (mineNow) {
-        showToast('HILO! Wähle die Richtung', 2400);
         playSfx('hiloChoice');
         vibrate([24, 40, 24]);
       } else {
-        showToast((name || 'Ein Spieler') + ' hat HILO – wählt die Richtung', 2000);
         playSfx('hiloChoice');
         vibrate(12);
       }
@@ -1287,16 +1581,16 @@ function handlePhoneEvents(prev: GameView | null, next: GameView, events: GameEv
       if (announced[pid]) continue;
       announced[pid] = true;
       if (isSelf) {
-        showToast('HILO! Karten zusammengeschoben', 1900);
+        showToast('HiLo – Karten zusammengeschoben', 1900);
         playSfx('hilo');
         vibrate([18, 36, 18]);
       } else {
-        showToast((name || 'Ein Spieler') + ' hat HILO', 1700);
+        showToast((name || 'Ein Spieler') + ' hat HiLo', 1700);
         playSfx('hilo');
         vibrate(10);
       }
     } else if (ev.type === 'lastRound') {
-      showToast('Letzte Runde – jeder hat noch einen Zug', 2800);
+      showToast('Letzte Runde', 2800);
       playSfx('lastRound');
       vibrate([26, 50, 26]);
     }
@@ -1309,7 +1603,7 @@ function handlePhoneEvents(prev: GameView | null, next: GameView, events: GameEv
     const selfWon = winners.indexOf(selfNow) >= 0;
     playSfx(selfWon ? 'win' : 'roundEnd');
     vibrate(selfWon ? [40, 70, 40, 70, 60] : [20, 40, 20]);
-    if (selfWon) showToast(winners.length > 1 ? 'Gleichstand – ihr gewinnt!' : 'Du gewinnst das Spiel!', 2600);
+    if (selfWon) showToast(winners.length > 1 ? 'Gleichstand – ihr gewinnt' : 'Du gewinnst', 2600);
   }
 }
 
@@ -1433,7 +1727,7 @@ function renderLobbyPanel(): void {
   const host = viewPlayer(view, view.hostId);
   const hostName = host ? host.name : '';
   const sig = view.phase + '|' + (view.hostId || '') + '|' + (view.canStart ? '1' : '0') + '|' + (view.selfId || '') + '|' +
-    view.players.map(function (p) { return p.id + ':' + p.name + ':' + (p.connected ? '1' : '0'); }).join('|');
+    view.players.map(function (p) { return p.id + ':' + p.name + ':' + (p.connected ? '1' : '0') + ':' + (p.isBot ? '1' : '0'); }).join('|');
   if (sig === lobbySig) return;
   lobbySig = sig;
 
@@ -1450,7 +1744,7 @@ function renderLobbyPanel(): void {
       (isMe ? '<span class="lobby-tag is-me">Du</span>' : '') +
       (pIsHost ? '<span class="lobby-tag">Host</span>' : '') +
       '</span>' +
-      (meHost && !p.connected
+      (meHost && (p.isBot || !p.connected)
         ? '<button type="button" class="lobby-remove" data-host-cmd="removePlayer" data-player="' + esc(p.id) + '">Entfernen</button>'
         : '<span class="lobby-state">' + (p.connected ? 'Bereit' : 'Offline') + '</span>') +
       '</div>';
@@ -1458,15 +1752,15 @@ function renderLobbyPanel(): void {
 
   let html = '<div class="lobby-card">';
   if (meHost) {
-    html += '<div class="lobby-role is-host">' + iconSvg('crown') + '<span>Du bist Host</span></div>';
-    html += '<div class="lobby-headline">' + (view.canStart ? 'Alle bereit – du startest das Spiel.' : (view.players.length < 2 ? 'Warte auf Mitspieler.' : 'Warte auf verbundene Spieler.')) + '</div>';
+    const hostLine = view.canStart ? 'Alle bereit' : (view.players.length < 2 ? 'Warte auf Mitspieler' : 'Warte auf Verbindung');
+    html += '<div class="lobby-headline">' + hostLine + '</div>';
   } else {
-    html += '<div class="lobby-role">' + iconSvg('users') + '<span>Warte auf <b>' + esc(hostName || 'den Host') + '</b></span></div>';
-    html += '<div class="lobby-headline">' + (view.canStart ? esc(hostName || 'Der Host') + ' startet das Spiel am Handy.' : 'Es fehlen noch Spieler.') + '</div>';
+    html += '<div class="lobby-headline">' + (view.canStart ? esc(hostName || 'Der Host') + ' startet' : 'Warte auf ' + esc(hostName || 'den Host')) + '</div>';
   }
   html += '<div class="lobby-list">' + rows + '</div>';
-  html += '<p class="lobby-note">Der Fernseher ist nur Anzeige – gespielt und gesteuert wird am Handy.</p>';
   if (meHost) {
+    const full = view.players.length >= 6;
+    html += '<button type="button" class="btn btn-secondary lobby-bot" data-host-cmd="addBot"' + (full ? ' disabled' : '') + '>+ Bot</button>';
     html += '<button type="button" class="btn btn-primary lobby-start" data-host-cmd="start"' + (view.canStart ? '' : ' disabled') + '>' + iconSvg('arrowRight') + '<span>Spiel starten</span></button>';
   }
   html += '</div>';
@@ -1480,18 +1774,14 @@ function selfSubtitle(self: PlayerView): string {
   }
   if (view.phase === 'playing') {
     if (self.isCurrent) {
-      if (view.pendingHilo) return 'HILO – Richtung wählen';
+      if (view.pendingHilo) return 'HiLo – Richtung wählen';
       if (view.pending && view.pending.playerId === self.id) {
         return view.pending.source === 'draw' ? 'Karte gezogen' : 'Ablage genommen';
       }
       return 'Dein Zug';
     }
-    const cur = viewPlayer(view, view.currentPlayerId);
-    const curName = cur ? cur.name : 'Mitspieler';
-    if (view.finishing) {
-      return self.isEnder ? 'Letzter Zug' : curName + ' · letzter Zug';
-    }
-    return curName + ' am Zug';
+    if (view.finishing) return self.isEnder ? 'Letzter Zug' : 'Letzte Runde';
+    return 'Wartet';
   }
   if (view.phase === 'roundEnd') return 'Runde gewertet';
   if (view.phase === 'gameOver') return 'Spiel beendet';
@@ -1558,41 +1848,12 @@ function renderTable(): void {
     const who = pendingPlayer ? esc(pendingPlayer.name) : 'Jemand';
     const verb = pending.source === 'draw' ? 'zieht' : 'nimmt';
     holdHtml =
-      '<div class="hold-visual"><div class="hold-empty">' + iconSvg('eye') + '<span>' + who + ' ' + verb + '</span></div></div>' +
-      '<div class="table-label">Mitte</div><div class="table-value">&nbsp;</div>';
+      '<div class="hold-visual"><div class="hold-empty">' + iconSvg('eye') + '<span>' + who + ' ' + verb + '</span></div></div>';
   } else if (view.pendingHilo) {
-    const ph = view.pendingHilo;
-    const mine = ph.playerId === view.selfId;
-    const who = mine ? 'Du' : (playerNameOf(view, ph.playerId) || 'Jemand');
     holdHtml =
-      '<div class="hold-visual"><div class="hold-empty is-hilo"><span class="hold-hilo">HILO</span><span>' + esc(who) + (mine ? ' wählst' : ' wählt') + '</span></div></div>' +
-      '<div class="table-label">Richtung</div><div class="table-value is-accent">' + (mine ? 'unten wählen' : '&nbsp;') + '</div>';
-  } else if (view.phase === 'reveal2') {
-    holdHtml =
-      '<div class="hold-visual"><div class="hold-empty">' + iconSvg('eye') + '<span>Startkarten</span></div></div>' +
-      '<div class="table-label">Aufdecken</div><div class="table-value">&nbsp;</div>';
-  } else if (view.phase === 'playing') {
-    let txt = 'Am Zug';
-    if (self && self.isCurrent) txt = 'Dein Zug';
-    else {
-      const cur = viewPlayer(view, view.currentPlayerId);
-      if (cur) txt = cur.name + ' am Zug';
-    }
-    holdHtml =
-      '<div class="hold-visual"><div class="hold-empty">' + iconSvg('info') + '<span>' + esc(txt) + '</span></div></div>' +
-      '<div class="table-label">Mitte</div><div class="table-value">&nbsp;</div>';
-  } else if (view.phase === 'roundEnd') {
-    holdHtml =
-      '<div class="hold-visual"><div class="hold-empty">' + iconSvg('crown') + '<span>Gewertet</span></div></div>' +
-      '<div class="table-label">Runde</div><div class="table-value">Wertung</div>';
-  } else if (view.phase === 'gameOver') {
-    holdHtml =
-      '<div class="hold-visual"><div class="hold-empty">' + iconSvg('crown') + '<span>Beendet</span></div></div>' +
-      '<div class="table-label">Spiel</div><div class="table-value">Ende</div>';
+      '<div class="hold-visual"><div class="hold-empty is-hilo"><span class="hold-hilo">HiLo</span></div></div>';
   } else {
-    holdHtml =
-      '<div class="hold-visual"><div class="hold-empty">' + iconSvg('info') + '<span>Bereit</span></div></div>' +
-      '<div class="table-label">Mitte</div><div class="table-value">&nbsp;</div>';
+    holdHtml = '';
   }
 
   const drawHint = canDraw ? 'Ziehen' : '';
@@ -1763,19 +2024,19 @@ function renderDock(): void {
     const phName = playerNameOf(view, ph.playerId) || 'Mitspieler';
     if (mine) {
       setDock('hilo',
-        '<div class="dock-head"><div class="dock-row"><div class="dock-title">HILO! Wohin schieben?</div><div class="hilo-tag">Diagonale</div></div></div>' +
+        '<div class="dock-head"><div class="dock-row"><div class="dock-title">HiLo – wohin schieben?</div><div class="hilo-tag">Diagonale</div></div></div>' +
         '<div class="hilo-choice">' +
-        '<button type="button" class="dock-btn hilo-btn" data-dock="hilo-up"' + (locked ? ' disabled' : '') + '>' +
-        '<span class="hilo-arrow">↑</span><span class="hilo-btn-text"><b>Nach oben</b><small>Spalten nach oben</small></span></button>' +
-        '<button type="button" class="dock-btn hilo-btn" data-dock="hilo-left"' + (locked ? ' disabled' : '') + '>' +
-        '<span class="hilo-arrow">←</span><span class="hilo-btn-text"><b>Nach links</b><small>Zeilen nach links</small></span></button>' +
+        '<button type="button" class="dock-btn hilo-btn" data-dock="hilo-up" aria-label="Nach oben schieben"' + (locked ? ' disabled' : '') + '>' +
+        '<span class="hilo-arrow">' + iconSvg('arrowUp') + '</span><span class="hilo-btn-text"><b>Nach oben</b></span></button>' +
+        '<button type="button" class="dock-btn hilo-btn" data-dock="hilo-left" aria-label="Nach links schieben"' + (locked ? ' disabled' : '') + '>' +
+        '<span class="hilo-arrow">' + iconSvg('arrowLeft') + '</span><span class="hilo-btn-text"><b>Nach links</b></span></button>' +
         '</div>');
       return;
     }
     const phTarget = viewPlayer(view, ph.playerId);
     let waitHtml =
-      '<div class="dock-head"><div class="dock-row"><div class="dock-title">HILO!</div><div class="hilo-tag">Diagonale</div></div>' +
-      '<div class="dock-text">' + esc(phName) + ' wählt die Richtung am Handy.</div></div>';
+      '<div class="dock-head"><div class="dock-row"><div class="dock-title">HiLo</div><div class="hilo-tag">Diagonale</div></div>' +
+      '<div class="dock-text">' + esc(phName) + ' wählt die Richtung</div></div>';
     if (isHost() && phTarget && !phTarget.connected) {
       waitHtml += '<div class="dock-actions">' + hostBtn('autoHilo', 'Für ' + phName + ' wählen', 'check', 'is-primary is-full') + '</div>';
     }
@@ -1785,9 +2046,9 @@ function renderDock(): void {
 
   if (view.phase === 'reveal2') {
     if (self.initialRevealed === 0) {
-      let text = 'Tippe 2 verdeckte Karten an';
+      let text = 'Zwei verdeckte Karten antippen';
       if (selected.length === 1) text = 'Noch eine Karte antippen';
-      else if (selected.length === 2) text = 'Wird aufgedeckt …';
+      else if (selected.length === 2) text = 'Wird aufgedeckt…';
       setDock('reveal2',
         '<div class="dock-row"><div class="dock-title">Startkarten</div>' +
         '<div class="dock-progress" aria-hidden="true"><i class="' + (selected.length >= 1 ? 'is-on' : '') + '"></i><i class="' + (selected.length >= 2 ? 'is-on' : '') + '"></i></div></div>' +
@@ -1803,8 +2064,8 @@ function renderDock(): void {
       else if (!p.connected && !offlinePlayer) offlinePlayer = p;
     }
     let waitHtml =
-      '<div class="dock-head"><div class="dock-title">Startkarten offen</div>' +
-      '<div class="dock-text">' + String(ready) + ' von ' + String(view.players.length) + ' bereit' + (offlinePlayer ? '' : ' – warte auf die anderen') + '</div></div>';
+      '<div class="dock-head"><div class="dock-title">Startkarten</div>' +
+      '<div class="dock-text">' + String(ready) + ' von ' + String(view.players.length) + ' bereit</div></div>';
     if (offlinePlayer && isHost()) {
       waitHtml += '<div class="dock-actions">' + hostBtn('autoReveal:' + offlinePlayer.id, 'Für ' + offlinePlayer.name + ' aufdecken', 'eye', 'is-primary is-full') + '</div>';
     }
@@ -1831,15 +2092,14 @@ function renderDock(): void {
     }
 
     if (!view.pending) {
-      setDock('turn', '<div class="dock-head"><div class="dock-title">Dein Zug</div><div class="dock-text">Tippe auf Stapel oder Ablage.</div></div>');
+      setDock('turn', '<div class="dock-head"><div class="dock-title">Dein Zug</div><div class="dock-text">Stapel oder Ablage antippen</div></div>');
       return;
     }
 
     const heldName = view.pending.card ? cardName(view.pending.card) : 'Karte';
     if (view.pending.source === 'discard') {
       setDock('swap',
-        '<div class="dock-head"><div class="dock-title">Tauschen</div><div class="dock-text">' + esc(heldName) + ' gegen eine Karte tauschen</div></div>' +
-        '<div class="dock-hint">Tippe die Karte an, die weg soll.</div>');
+        '<div class="dock-head"><div class="dock-title">Tauschen</div><div class="dock-text">' + esc(heldName) + ' gegen eine Karte tauschen</div></div>');
       return;
     }
 
@@ -1849,7 +2109,7 @@ function renderDock(): void {
       '<button type="button" data-dock="mode-swap" class="' + (isSwap ? 'is-active' : '') + '" aria-pressed="' + (isSwap ? 'true' : 'false') + '">Tauschen</button>' +
       '<button type="button" data-dock="mode-discard" class="' + (!isSwap ? 'is-active' : '') + '" aria-pressed="' + (!isSwap ? 'true' : 'false') + '">Ablegen</button>' +
       '</div><div class="dock-held">' + esc(heldName) + '</div></div>' +
-      '<div class="dock-hint">' + (isSwap ? 'Tippe eine Karte an, um zu tauschen.' : 'Tippe eine verdeckte Karte an: ablegen & aufdecken.') + '</div>');
+      '<div class="dock-hint">' + (isSwap ? 'Karte antippen zum Tauschen' : 'Verdeckte Karte antippen') + '</div>');
     return;
   }
 
@@ -1953,11 +2213,11 @@ function buildRoundSheet(): string {
     const isEnder = p.id === rr.enderId;
     let tags = '';
     if (p.id === view.selfId) tags += '<span class="res-tag is-me">Du</span>';
-    if (isEnder) tags += '<span class="res-tag">Ender</span>';
+    if (isEnder) tags += '<span class="res-tag">Rundenende</span>';
     if (doubled) tags += '<span class="res-tag is-double">×2</span>';
     rows +=
       '<div class="res-row' + (isEnder ? ' is-ender' : '') + '" data-player-id="' + esc(p.id) + '">' +
-      '<div><div class="res-name"><span class="res-player">' + esc(p.name) + '</span>' + tags + '</div><div class="res-detail">Summe ' + fmtNum(raw) + '</div></div>' +
+      '<div><div class="res-name"><span class="res-player">' + esc(p.name) + '</span>' + tags + '</div><div class="res-detail">Karten ' + formatSigned(raw) + '</div></div>' +
       '<div class="res-points' + (doubled ? ' is-doubled' : '') + '">' + formatSigned(pts) + '</div>' +
       '<div class="res-total"><b>' + fmtNum(p.total) + '</b></div>' +
       '</div>';
@@ -2033,7 +2293,7 @@ function buildGameOverSheet(): string {
 
   return (
     '<div class="sheet" role="dialog" aria-modal="true" aria-label="Spielende">' +
-    sheetHead('Spiel beendet', iconSvg('crown') + esc(title)) +
+    sheetHead('Spielende', iconSvg('crown') + esc(title)) +
     '<div class="standings">' + standings + '</div>' +
     historyHtml +
     sheetActions('newGame', 'Neues Spiel') +
@@ -2068,10 +2328,10 @@ function renderConn(): void {
   let title = 'Verbunden';
   if (connState === 'connected') {
     cls = 'conn-dot';
-    title = 'Verbunden';
+    title = activeTransport === 'relay' ? 'Verbunden über Relay' : (activeTransport === 'peerjs' ? 'Verbunden direkt' : 'Verbunden');
   } else if (connState === 'connecting') {
     cls = 'conn-dot is-connecting';
-    title = 'Verbinde …';
+    title = 'Verbinde…';
   } else {
     cls = 'conn-dot is-offline';
     title = connState === 'offline' ? 'Offline' : 'Verbindung wird wiederhergestellt';
@@ -2266,6 +2526,8 @@ function handleHostCommand(raw: string, playerId: string): void {
     if (view.pendingHilo) sendHostCommand('autoHilo');
   } else if (cmd === 'removePlayer') {
     if (targetId) sendHostCommand('removePlayer', targetId);
+  } else if (cmd === 'addBot') {
+    if (view.phase === 'lobby' && view.players.length < 6) sendHostCommand('addBot');
   }
 }
 
@@ -2331,12 +2593,12 @@ function init(): void {
     const room = normalizeRoomCode(roomInput.value);
     const name = nameInput.value.replace(/\s+/g, ' ').trim().slice(0, MAX_NAME_LENGTH);
     if (!isValidRoomCode(room)) {
-      setJoinError('Code prüfen (5 Zeichen).');
+      setJoinError('Code prüfen (5 Zeichen)');
       roomInput.focus();
       return;
     }
     if (!name) {
-      setJoinError('Name fehlt.');
+      setJoinError('Name fehlt');
       nameInput.focus();
       return;
     }
@@ -2406,6 +2668,10 @@ function init(): void {
     if (p) {
       try { p.destroy(); } catch (e) { /* ignore */ }
     }
+    const r = relay;
+    if (r) {
+      try { r.close(); } catch (e) { /* ignore */ }
+    }
   });
 
   window.setInterval(function () {
@@ -2429,6 +2695,8 @@ function init(): void {
     getSession: function () { return session; },
     getSelfId: function () { return selfId; },
     getConnState: function () { return connState; },
+    getTransport: function () { return activeTransport; },
+    getJoinProgress: function () { return joinProgress; },
     getSelectedCells: function () { return selectedCells.slice(); },
     getSheetMode: function () { return sheetMode; },
     getRoomCode: function () { return view ? view.roomCode : (session ? session.room : ''); },

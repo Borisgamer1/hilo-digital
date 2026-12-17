@@ -222,7 +222,7 @@ button:focus-visible {
   -webkit-transform: translateX(60px) rotate(10deg) translateY(9px);
 }
 .join-title {
-  margin: 6px 0 14px;
+  margin: 8px 0 16px;
   font-family: "Fraunces", Georgia, serif;
   font-weight: 600;
   font-size: 36px;
@@ -240,7 +240,7 @@ button:focus-visible {
 .field {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 4px;
 }
 .field-label {
   font-size: 12.5px;
@@ -251,7 +251,7 @@ button:focus-visible {
 .input {
   width: 100%;
   height: 50px;
-  padding: 0 13px;
+  padding: 0 12px;
   border-radius: 12px;
   border: 1px solid var(--line-strong);
   background-color: var(--surface);
@@ -284,13 +284,21 @@ button:focus-visible {
   text-transform: none;
 }
 .form-error {
-  padding: 9px 11px;
+  padding: 8px 12px;
   border-radius: 10px;
   border: 1px solid rgba(255, 179, 166, 0.28);
   background-color: rgba(255, 179, 166, 0.08);
   color: var(--danger);
   font-size: 13.5px;
   line-height: 1.35;
+}
+.join-status {
+  min-height: 20px;
+  margin-top: -4px;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--muted);
+  text-align: center;
 }
 
 /* Game screen: everything fits one viewport */
@@ -796,7 +804,7 @@ button:focus-visible {
   text-overflow: ellipsis;
 }
 .dock-text {
-  margin-top: 1px;
+  margin-top: 0;
   font-size: 12.5px;
   line-height: 1.25;
   color: var(--muted);
@@ -1601,7 +1609,7 @@ button:focus-visible {
    Polish: lobby panel, host controls, HiLo choice, top toasts, no placeholders
    --------------------------------------------------------------------------- */
 .dock {
-  padding: 7px 10px;
+  padding: 8px 12px;
   gap: 4px;
 }
 .dock-actions {
@@ -1647,29 +1655,28 @@ button:focus-visible {
 }
 .hilo-tag {
   flex: none;
-  padding: 2px 7px;
+  padding: 4px 8px;
   border-radius: 6px;
-  border: 1px solid rgba(226, 178, 87, 0.4);
-  background-color: rgba(226, 178, 87, 0.12);
+  border: 1px solid rgba(226, 178, 87, 0.32);
+  background-color: rgba(226, 178, 87, 0.1);
   color: var(--accent-soft);
-  font-size: 10.5px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  line-height: 1.35;
-  text-transform: uppercase;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0;
+  line-height: 1.2;
 }
 .hilo-choice {
   display: flex;
-  gap: 6px;
+  gap: 8px;
 }
 .hilo-btn {
   flex: 1;
   min-width: 0;
-  min-height: 44px;
-  padding: 4px 8px;
-  justify-content: flex-start;
-  gap: 7px;
-  border-radius: 11px;
+  min-height: 48px;
+  padding: 8px;
+  justify-content: center;
+  gap: 8px;
+  border-radius: 12px;
   border: 1px solid rgba(226, 178, 87, 0.46);
   background-color: var(--surface-3);
   color: var(--text);
@@ -1679,15 +1686,16 @@ button:focus-visible {
 }
 .hilo-arrow {
   flex: none;
-  width: 24px;
-  height: 24px;
-  border-radius: 50%;
-  background-color: var(--accent);
-  color: var(--ink);
-  font-size: 16px;
-  font-weight: 700;
-  line-height: 24px;
-  text-align: center;
+  width: 20px;
+  height: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent);
+}
+.hilo-arrow .icon {
+  width: 20px;
+  height: 20px;
 }
 .hilo-btn-text {
   display: flex;
@@ -1698,7 +1706,7 @@ button:focus-visible {
   text-align: left;
 }
 .hilo-btn-text b {
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 600;
   color: var(--text);
 }
@@ -1724,8 +1732,8 @@ button:focus-visible {
 .hold-hilo {
   font-family: "Fraunces", Georgia, serif;
   font-weight: 600;
-  font-size: 17px;
-  letter-spacing: 0.07em;
+  font-size: 18px;
+  letter-spacing: 0.02em;
   line-height: 1;
   color: var(--accent);
 }
@@ -1752,35 +1760,33 @@ button:focus-visible {
   left: -0.3em;
   border-radius: 1.05em;
   border: 0.2em solid var(--accent);
-  box-shadow: 0 0 1.1em rgba(226, 178, 87, 0.55), inset 0 0 0.7em rgba(226, 178, 87, 0.22);
   pointer-events: none;
-  animation: hiloCellPulse 1.05s ease-in-out infinite;
 }
 .board.is-hilo .cell:not(.is-empty) {
   animation: cellHiloPop 0.6s var(--ease);
 }
 
-/* Top toasts: quiet pills above the content, never covering the board. */
+/* Top toasts: quiet surface below the header, never covering it. */
 .toast {
-  top: calc(8px + env(safe-area-inset-top, 0px));
+  top: calc(56px + env(safe-area-inset-top, 0px));
   bottom: auto;
   z-index: 60;
-  max-width: calc(100vw - 28px);
-  padding: 9px 16px;
-  border-radius: 999px;
-  border: 1px solid rgba(20, 41, 31, 0.12);
-  background-color: #f4ead7;
-  color: #17281f;
-  font-size: 13.5px;
-  font-weight: 600;
-  line-height: 1.25;
+  max-width: calc(100vw - 32px);
+  padding: 8px 14px;
+  border-radius: 10px;
+  border: 1px solid rgba(226, 178, 87, 0.32);
+  background-color: var(--surface-3);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.3;
   text-align: center;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  box-shadow: 0 12px 26px rgba(0, 0, 0, 0.36);
-  transform: translateX(-50%) translateY(-14px);
-  -webkit-transform: translateX(-50%) translateY(-14px);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.28);
+  transform: translateX(-50%) translateY(-8px);
+  -webkit-transform: translateX(-50%) translateY(-8px);
 }
 .toast.is-visible {
   opacity: 1;
@@ -1808,36 +1814,13 @@ button:focus-visible {
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  padding: 16px 14px;
-  border-radius: 18px;
+  padding: 16px;
+  border-radius: 16px;
   border: 1px solid var(--line);
   background-color: var(--surface);
-  background-image: linear-gradient(180deg, rgba(226, 178, 87, 0.08) 0%, rgba(226, 178, 87, 0) 42%);
-}
-.lobby-role {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--accent-soft);
-}
-.lobby-role .icon {
-  width: 17px;
-  height: 17px;
-  color: var(--accent);
-}
-.lobby-role b {
-  color: var(--text);
-}
-.lobby-role.is-host {
-  color: var(--accent);
-  font-size: 12px;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
 }
 .lobby-headline {
-  margin-top: 6px;
+  margin-top: 0;
   font-family: "Fraunces", Georgia, serif;
   font-weight: 600;
   font-size: 26px;
@@ -1846,20 +1829,20 @@ button:focus-visible {
   color: var(--text);
 }
 .lobby-list {
-  margin-top: 14px;
+  margin-top: 16px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 .lobby-row {
-  min-height: 46px;
-  padding: 0 10px;
+  min-height: 48px;
+  padding: 0 12px;
   border-radius: 12px;
   border: 1px solid var(--line);
   background-color: var(--surface-2);
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
 }
 .lobby-row.is-host {
   border-color: rgba(226, 178, 87, 0.34);
@@ -1869,8 +1852,8 @@ button:focus-visible {
   opacity: 0.66;
 }
 .lobby-idx {
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   flex: none;
   border-radius: 50%;
   border: 1px solid rgba(226, 178, 87, 0.4);
@@ -1878,7 +1861,7 @@ button:focus-visible {
   font-family: "Fraunces", Georgia, serif;
   font-weight: 600;
   font-size: 12px;
-  line-height: 20px;
+  line-height: 22px;
   text-align: center;
 }
 .lobby-name {
@@ -1896,14 +1879,14 @@ button:focus-visible {
 }
 .lobby-tag {
   flex: none;
-  padding: 1px 6px;
-  border-radius: 5px;
+  padding: 2px 6px;
+  border-radius: 6px;
   border: 1px solid rgba(226, 178, 87, 0.3);
   background-color: rgba(226, 178, 87, 0.1);
   color: var(--accent-soft);
-  font-size: 10px;
-  font-weight: 600;
-  line-height: 1.35;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.3;
   white-space: nowrap;
 }
 .lobby-tag.is-me {
@@ -1913,7 +1896,7 @@ button:focus-visible {
 }
 .lobby-state {
   flex: none;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--faint);
 }
 .lobby-row.is-host .lobby-state {
@@ -1922,22 +1905,23 @@ button:focus-visible {
 .lobby-remove {
   flex: none;
   min-height: 32px;
-  padding: 0 10px;
+  padding: 0 12px;
   border-radius: 8px;
   border: 1px solid rgba(226, 178, 87, 0.4);
   background-color: rgba(0, 0, 0, 0.18);
   color: var(--accent-soft);
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 600;
 }
-.lobby-note {
-  margin: 12px 2px 12px;
-  font-size: 12px;
-  line-height: 1.4;
-  color: var(--muted);
+.lobby-bot {
+  margin-top: auto;
+  width: 100%;
+  min-height: 44px;
+  font-size: 14.5px;
+  flex: none;
 }
 .lobby-start {
-  margin-top: auto;
+  margin-top: 8px;
   width: 100%;
   min-height: 52px;
   font-size: 16.5px;
@@ -1983,10 +1967,6 @@ button:focus-visible {
   color: var(--ink);
 }
 
-@keyframes hiloCellPulse {
-  0%, 100% { opacity: 1; transform: scale(1); -webkit-transform: scale(1); }
-  50% { opacity: 0.72; transform: scale(1.025); -webkit-transform: scale(1.025); }
-}
 @keyframes cellHiloPop {
   0% { transform: scale(1); -webkit-transform: scale(1); }
   40% { transform: scale(1.045); -webkit-transform: scale(1.045); }
@@ -2000,9 +1980,9 @@ button:focus-visible {
     padding: calc(12px + env(safe-area-inset-top, 0px)) 22px calc(12px + env(safe-area-inset-bottom, 0px));
   }
   .toast {
-    top: calc(10px + env(safe-area-inset-top, 0px));
+    top: calc(60px + env(safe-area-inset-top, 0px));
     max-width: 460px;
-    font-size: 14.5px;
+    font-size: 13.5px;
   }
   .join-screen {
     display: grid;

@@ -360,6 +360,8 @@ const ICON_PATHS: { [key: string]: string } = {
   expandOff:
     '<path d="M8 3.5V8H3.5M16.5 8H12V3.5M12 16.5V12h4.5M3.5 12H8v4.5"/>',
   arrowRight: '<path d="M4 12h15M13 6l6 6-6 6"/>',
+  arrowUp: '<path d="M12 20V5M6 11l6-6 6 6"/>',
+  arrowLeft: '<path d="M20 12H5M11 6l-6 6 6 6"/>',
   check: '<path d="M4.5 12.5l4.8 4.8L19.5 7"/>',
   x: '<path d="M5.5 5.5l13 13M18.5 5.5l-13 13"/>',
   rotate:

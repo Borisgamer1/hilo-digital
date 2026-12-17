@@ -1,15 +1,21 @@
-// TV host: owns the authoritative GameState and the PeerJS host peer.
-// Phones connect directly to this peer via WebRTC data channels.
+// TV host: owns the authoritative GameState and reaches phones in two ways:
+//  1. Room relay over outgoing wss on port 443 (no WebRTC/TURN, works behind
+//     any NAT and in every Chrome). Primary path.
+//  2. PeerJS WebRTC data channels (direct / STUN / optional TURN). Kept as a
+//     second independent path so nothing that worked before breaks.
+// Phones can arrive on either path; both feed the same join/action handling.
 
 import {
   EngineResult,
   GameAction,
   GameState,
+  addBot,
   applyAction,
   autoPlayOfflineTurn,
   autoRevealForOfflinePlayer,
   canStartGame,
   createLobby,
+  findPlayer,
   findResumablePlayer,
   joinLobby,
   newGame,
@@ -18,6 +24,18 @@ import {
   setPlayerConnected,
   startGame,
 } from '../shared/engine';
+import {
+  RelayConnection,
+  createRelayConnection,
+  randomSlugPart,
+  relayDisabled,
+} from '../shared/relay';
+import {
+  applyBotStep,
+  botDecisionKey,
+  botStepDelay,
+  nextBotDecision,
+} from '../shared/bot';
 import { GameView, buildView, getTvView } from '../shared/views';
 import {
   ClientToHost,
@@ -29,24 +47,37 @@ import {
 } from '../shared/protocol';
 
 export type HostStatus = 'connecting' | 'ready' | 'signaling-lost';
+export type LinkState = 'connecting' | 'ready' | 'lost';
+
+export interface HostLinkInfo {
+  relay: LinkState;
+  peerjs: LinkState;
+  relayAttempt: number;
+  peerjsAttempt: number;
+  relayError: string;
+  peerjsError: string;
+}
 
 export interface HostCallbacks {
   onView(view: GameView): void;
   onRoomCode(code: string): void;
   onStatus(status: HostStatus): void;
   onError(message: string): void;
+  onLinks?(info: HostLinkInfo): void;
 }
 
 export interface HostHandle {
   startGame(): void;
   nextRound(): void;
   newGame(): void;
+  addBot(): void;
   removePlayer(playerId: string): void;
   autoRevealOffline(playerId: string): void;
   autoPlayOffline(): void;
   close(): void;
   getRoomCode(): string;
   getState(): GameState;
+  getLinks(): HostLinkInfo;
 }
 
 interface ConnEntry {
@@ -55,18 +86,58 @@ interface ConnEntry {
   welcomed: boolean;
 }
 
+function relayReasonText(reason: string): string {
+  if (reason === 'timeout') return 'Relay antwortet nicht';
+  if (reason === 'slug_taken') return 'Relay-Kennung belegt';
+  if (reason === 'room_full') return 'Relay-Raum ist voll';
+  if (reason === 'room_locked') return 'Relay-Raum ist gesperrt';
+  if (reason === 'unsupported') return 'WebSocket nicht verfügbar';
+  return 'Relay nicht erreichbar';
+}
+
+function peerErrorText(type: string): string {
+  if (type === 'browser-incompatible') return 'WebRTC nicht verfügbar';
+  if (type === 'network' || type === 'server-error' || type === 'socket-error' || type === 'socket-closed') {
+    return 'PeerJS-Server nicht erreichbar';
+  }
+  if (type === 'unavailable-id') return 'Raumcode belegt';
+  return 'Direktverbindung fehlgeschlagen';
+}
+
 export function createHost(initialRoomCode: string | null, cb: HostCallbacks): HostHandle {
   let roomCode = initialRoomCode || generateRoomCode();
   const state = createLobby(roomCode);
-  let peer: any = null;
   let closing = false;
   let entries: ConnEntry[] = [];
   const playerConns: { [playerId: string]: any } = {};
+
+  // PeerJS / WebRTC path
+  let peer: any = null;
   let reconnectTimer: any = null;
   let fallbackTimer: any = null;
   let openTimer: any = null;
   let hostReconnectAttempts = 0;
+
+  // Relay path
+  let relayConn: RelayConnection | null = null;
+  let relayTimer: any = null;
+  let relayGen = 0;
+  let relayAttempt = 0;
+  let relayState: LinkState = 'connecting';
+  let relayError = '';
+  const relayConns: { [slug: string]: any } = {};
+
+  // PeerJS status
+  let peerState: LinkState = 'connecting';
+  let peerAttempt = 0;
+  let peerError = '';
+
   let codeRetries = 0;
+  let hostStatus: HostStatus = 'connecting';
+
+  // Bots
+  let botTimer: any = null;
+  let botSig = '';
 
   function send(entry: ConnEntry, msg: HostToClient): void {
     try {
@@ -103,13 +174,14 @@ export function createHost(initialRoomCode: string | null, cb: HostCallbacks): H
         // Ignore; close handler takes care of it.
       }
     }
+    scheduleBots();
   }
 
   function detachEntry(entry: ConnEntry): void {
     if (entry.playerId && playerConns[entry.playerId] === entry.conn) {
       delete playerConns[entry.playerId];
       const player = setPlayerConnected(state, entry.playerId, false);
-      if (player) broadcast();
+      if (player && player.connected === false) broadcast();
     }
     entry.playerId = null;
     entry.welcomed = false;
@@ -244,6 +316,12 @@ export function createHost(initialRoomCode: string | null, cb: HostCallbacks): H
     return newGame(state, Math.random);
   }
 
+  function doAddBot(): EngineResult {
+    const res = addBot(state);
+    if (!res.ok) return res;
+    return { ok: true };
+  }
+
   function doRemovePlayer(playerId: string): EngineResult {
     const res = removeLobbyPlayer(state, playerId, true);
     if (!res.ok) return res;
@@ -286,6 +364,7 @@ export function createHost(initialRoomCode: string | null, cb: HostCallbacks): H
     if (command === 'start') res = doStart();
     else if (command === 'nextRound') res = doNextRound();
     else if (command === 'newGame') res = doNewGame();
+    else if (command === 'addBot') res = doAddBot();
     else if (command === 'removePlayer') res = doRemovePlayer(String(msg.playerId || ''));
     else if (command === 'autoReveal') res = doAutoReveal(String(msg.playerId || ''));
     else if (command === 'autoPlay') res = doAutoPlay();
@@ -356,6 +435,230 @@ export function createHost(initialRoomCode: string | null, cb: HostCallbacks): H
     });
   }
 
+  // -------------------------------------------------------------------------
+  // Bots
+  // -------------------------------------------------------------------------
+
+  function clearBotTimer(): void {
+    if (botTimer) {
+      clearTimeout(botTimer);
+      botTimer = null;
+    }
+    botSig = '';
+  }
+
+  function scheduleBots(): void {
+    if (closing) return;
+    const decision = nextBotDecision(state);
+    const sig = botDecisionKey(state, decision);
+    if (!decision || !sig) {
+      if (botTimer) clearBotTimer();
+      else botSig = '';
+      return;
+    }
+    if (botTimer && sig === botSig) return;
+    if (botTimer) clearTimeout(botTimer);
+    botSig = sig;
+    const delay = botStepDelay(decision.kind, Math.random);
+    botTimer = setTimeout(function () {
+      botTimer = null;
+      if (closing) return;
+      const now = nextBotDecision(state);
+      if (!now || botDecisionKey(state, now) !== sig) {
+        botSig = '';
+        scheduleBots();
+        return;
+      }
+      const res = applyBotStep(state, Math.random);
+      botSig = '';
+      if (!res.ok) {
+        // Last resort so a bot can never stall the table.
+        const bot = findPlayer(state, now.playerId);
+        if (bot) {
+          const prevConnected = bot.connected;
+          bot.connected = false;
+          let done = false;
+          if (state.phase === 'reveal2') done = autoRevealForOfflinePlayer(state, now.playerId).ok;
+          else if (state.phase === 'playing') done = autoPlayOfflineTurn(state, Math.random).ok;
+          bot.connected = prevConnected;
+          if (done) {
+            broadcast();
+            return;
+          }
+        }
+      }
+      broadcast();
+    }, delay);
+  }
+
+  // -------------------------------------------------------------------------
+  // Relay transport (WebSocket)
+  // -------------------------------------------------------------------------
+
+  function createRelayConnAdapter(slug: string): any {
+    const listeners: { [evt: string]: any[] } = { data: [], close: [], error: [] };
+    let closed = false;
+
+    function fire(evt: string, arg?: any): void {
+      const list = (listeners[evt] || []).slice();
+      let i = 0;
+      for (i = 0; i < list.length; i++) {
+        try { list[i](arg); } catch (e) { /* ignore */ }
+      }
+    }
+
+    const adapter: any = {
+      open: true,
+      send: function (msg: any): void {
+        if (closed || !relayConn) return;
+        relayConn.sendTo(slug, msg);
+      },
+      close: function (): void {
+        if (closed) return;
+        closed = true;
+        adapter.open = false;
+        if (relayConns[slug] === adapter) delete relayConns[slug];
+        fire('close');
+      },
+      on: function (evt: string, fn: any): void {
+        if (!listeners[evt]) listeners[evt] = [];
+        listeners[evt].push(fn);
+      },
+      emitData: function (raw: any): void {
+        if (!closed) fire('data', raw);
+      },
+      emitRemoteClose: function (): void {
+        if (closed) return;
+        closed = true;
+        adapter.open = false;
+        if (relayConns[slug] === adapter) delete relayConns[slug];
+        fire('close');
+      },
+    };
+    return adapter;
+  }
+
+  function relayConnFor(slug: string): any {
+    if (relayConns[slug]) return relayConns[slug];
+    const adapter = createRelayConnAdapter(slug);
+    relayConns[slug] = adapter;
+    handleConnection(adapter);
+    return adapter;
+  }
+
+  function detachRelayConns(): void {
+    const slugs: string[] = [];
+    let key = '';
+    for (key in relayConns) {
+      if (Object.prototype.hasOwnProperty.call(relayConns, key)) slugs.push(key);
+    }
+    let i = 0;
+    for (i = 0; i < slugs.length; i++) {
+      const c = relayConns[slugs[i]];
+      if (c) c.emitRemoteClose();
+    }
+    for (key in relayConns) {
+      if (Object.prototype.hasOwnProperty.call(relayConns, key)) delete relayConns[key];
+    }
+  }
+
+  function closeRelay(): void {
+    relayGen += 1;
+    if (relayTimer) {
+      clearTimeout(relayTimer);
+      relayTimer = null;
+    }
+    detachRelayConns();
+    const old = relayConn;
+    relayConn = null;
+    if (old) {
+      try { old.close(); } catch (e) { /* ignore */ }
+    }
+  }
+
+  function scheduleRelayReconnect(): void {
+    if (closing || relayTimer) return;
+    const attempt = Math.max(0, relayAttempt - 1);
+    const delay = Math.min(600 * Math.pow(1.8, attempt), 5000);
+    relayTimer = setTimeout(function () {
+      relayTimer = null;
+      if (closing) return;
+      openRelay();
+    }, Math.max(500, delay));
+  }
+
+  function openRelay(): void {
+    if (closing) return;
+    if (relayDisabled()) {
+      relayState = 'lost';
+      relayError = 'Relay deaktiviert';
+      updateLinks();
+      return;
+    }
+    relayAttempt += 1;
+    relayState = 'connecting';
+    relayError = '';
+    updateLinks();
+    const myGen = relayGen;
+    const attemptRoom = roomCode;
+    const slug = 'tv-' + randomSlugPart(6);
+    let rc: RelayConnection;
+    try {
+      rc = createRelayConnection({
+        room: attemptRoom,
+        slug: slug,
+        role: 'host',
+        onOpen: function (info: any): void {
+          if (closing || relayConn !== rc || myGen !== relayGen) return;
+          if (info.conflict && state.players.length === 0 && codeRetries < 6) {
+            rotateRoom();
+            return;
+          }
+          relayState = 'ready';
+          relayAttempt = 0;
+          relayError = '';
+          updateLinks();
+        },
+        onClose: function (reason: string): void {
+          if (closing || relayConn !== rc || myGen !== relayGen) return;
+          relayConn = null;
+          relayState = 'lost';
+          relayError = relayReasonText(reason);
+          detachRelayConns();
+          updateLinks();
+          scheduleRelayReconnect();
+        },
+        onError: function (message: string): void {
+          if (closing || relayConn !== rc || myGen !== relayGen) return;
+          relayError = message || relayError;
+          updateLinks();
+        },
+        onMessage: function (from: string, payload: any): void {
+          if (closing || relayConn !== rc || myGen !== relayGen) return;
+          if (!from) return;
+          const conn = relayConnFor(from);
+          conn.emitData(payload);
+        },
+        onPeerLeave: function (peerSlug: string): void {
+          if (closing || relayConn !== rc || myGen !== relayGen) return;
+          const c = relayConns[peerSlug];
+          if (c) c.emitRemoteClose();
+        },
+      });
+    } catch (e) {
+      relayState = 'lost';
+      relayError = 'Relay nicht erreichbar';
+      updateLinks();
+      scheduleRelayReconnect();
+      return;
+    }
+    relayConn = rc;
+  }
+
+  // -------------------------------------------------------------------------
+  // PeerJS transport
+  // -------------------------------------------------------------------------
+
   function closePeer(): void {
     if (openTimer) { clearTimeout(openTimer); openTimer = null; }
     const old = peer;
@@ -406,13 +709,28 @@ export function createHost(initialRoomCode: string | null, cb: HostCallbacks): H
     openPeer();
   }
 
+  function setPeerLost(message: string): void {
+    peerState = 'lost';
+    if (message) peerError = message;
+    updateLinks();
+  }
+
   function openPeer(): void {
-    cb.onStatus('connecting');
+    if (closing) return;
+    peerAttempt += 1;
+    peerState = 'connecting';
+    peerError = '';
+    updateLinks();
     let p: any;
     try {
       p = new Peer(peerIdForRoom(roomCode), getPeerOptions());
     } catch (e) {
-      cb.onStatus('signaling-lost');
+      const msg = e && (e as any).message ? String((e as any).message) : '';
+      if (msg.indexOf('WebRTC') >= 0) {
+        setPeerLost('WebRTC nicht verfügbar');
+        return;
+      }
+      setPeerLost('Direktverbindung nicht verfügbar');
       scheduleReconnect(peer);
       return;
     }
@@ -422,7 +740,7 @@ export function createHost(initialRoomCode: string | null, cb: HostCallbacks): H
     openTimer = setTimeout(function () {
       openTimer = null;
       if (closing || p !== peer || p._hiloOpened) return;
-      cb.onStatus('signaling-lost');
+      setPeerLost('Direktverbindung antwortet nicht');
       scheduleReconnect(p);
     }, 12000);
 
@@ -434,7 +752,10 @@ export function createHost(initialRoomCode: string | null, cb: HostCallbacks): H
       if (openTimer) { clearTimeout(openTimer); openTimer = null; }
       if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
       if (fallbackTimer) { clearTimeout(fallbackTimer); fallbackTimer = null; }
-      cb.onStatus('ready');
+      peerState = 'ready';
+      peerAttempt = 0;
+      peerError = '';
+      updateLinks();
       broadcast();
     });
 
@@ -448,13 +769,13 @@ export function createHost(initialRoomCode: string | null, cb: HostCallbacks): H
 
     p.on('disconnected', function () {
       if (p !== peer || closing) return;
-      cb.onStatus('signaling-lost');
+      setPeerLost('Direktverbindung getrennt');
       scheduleReconnect(p);
     });
 
     p.on('close', function () {
       if (p !== peer || closing) return;
-      cb.onStatus('signaling-lost');
+      setPeerLost('Direktverbindung getrennt');
       scheduleReconnect(p);
     });
 
@@ -462,24 +783,71 @@ export function createHost(initialRoomCode: string | null, cb: HostCallbacks): H
       if (p !== peer || closing) return;
       const type = err && err.type ? String(err.type) : 'unknown';
       if (type === 'unavailable-id' && !p._hiloOpened && state.players.length === 0 && codeRetries < 6) {
-        // Collision with an existing public room code: pick a fresh one.
-        codeRetries++;
-        roomCode = generateRoomCode();
-        state.roomCode = roomCode;
-        cb.onRoomCode(roomCode);
-        closePeer();
-        openPeer();
+        // Collision with an existing room code: pick a fresh one.
+        rotateRoom();
         return;
       }
-      cb.onStatus('signaling-lost');
+      setPeerLost(peerErrorText(type));
+      if (type === 'browser-incompatible') return; // WebRTC is missing for good; the relay stays.
       scheduleReconnect(p);
     });
   }
 
-  openPeer();
+  // -------------------------------------------------------------------------
+  // Shared status and room-code rotation
+  // -------------------------------------------------------------------------
+
+  function linksInfo(): HostLinkInfo {
+    return {
+      relay: relayState,
+      peerjs: peerState,
+      relayAttempt: relayAttempt,
+      peerjsAttempt: peerAttempt,
+      relayError: relayError,
+      peerjsError: peerError,
+    };
+  }
+
+  function updateLinks(): void {
+    const next: HostStatus = relayState === 'ready' || peerState === 'ready' ? 'ready' : (relayState === 'lost' && peerState === 'lost' ? 'signaling-lost' : 'connecting');
+    if (cb.onLinks) cb.onLinks(linksInfo());
+    if (next !== hostStatus) {
+      hostStatus = next;
+      cb.onStatus(next);
+    }
+  }
+
+  function rotateRoom(): void {
+    codeRetries++;
+    roomCode = generateRoomCode();
+    state.roomCode = roomCode;
+    cb.onRoomCode(roomCode);
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    if (fallbackTimer) { clearTimeout(fallbackTimer); fallbackTimer = null; }
+    closeRelay();
+    closePeer();
+    hostReconnectAttempts = 0;
+    relayAttempt = 0;
+    peerAttempt = 0;
+    relayState = relayDisabled() ? 'lost' : 'connecting';
+    peerState = 'connecting';
+    relayError = relayDisabled() ? 'Relay deaktiviert' : '';
+    peerError = '';
+    updateLinks();
+    openRelay();
+    openPeer();
+  }
+
+  // -------------------------------------------------------------------------
+  // Boot
+  // -------------------------------------------------------------------------
+
   cb.onRoomCode(roomCode);
-  cb.onStatus('connecting');
   cb.onView(getTvView(state));
+  cb.onLinks && cb.onLinks(linksInfo());
+  updateLinks();
+  openRelay();
+  openPeer();
 
   return {
     startGame: function (): void {
@@ -500,6 +868,14 @@ export function createHost(initialRoomCode: string | null, cb: HostCallbacks): H
     },
     newGame: function (): void {
       const res = doNewGame();
+      if (!res.ok) {
+        cb.onError(res.error);
+        return;
+      }
+      broadcast();
+    },
+    addBot: function (): void {
+      const res = doAddBot();
       if (!res.ok) {
         cb.onError(res.error);
         return;
@@ -532,13 +908,16 @@ export function createHost(initialRoomCode: string | null, cb: HostCallbacks): H
     },
     close: function (): void {
       closing = true;
+      clearBotTimer();
       if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
       if (fallbackTimer) { clearTimeout(fallbackTimer); fallbackTimer = null; }
-      if (openTimer) { clearTimeout(openTimer); openTimer = null; }
+      if (relayTimer) { clearTimeout(relayTimer); relayTimer = null; }
       entries.forEach(function (entry) {
         try { entry.conn.close(); } catch (e) { /* ignore */ }
       });
       entries = [];
+      detachRelayConns();
+      closeRelay();
       closePeer();
     },
     getRoomCode: function (): string {
@@ -546,6 +925,9 @@ export function createHost(initialRoomCode: string | null, cb: HostCallbacks): H
     },
     getState: function (): GameState {
       return state;
+    },
+    getLinks: function (): HostLinkInfo {
+      return linksInfo();
     },
   };
 }

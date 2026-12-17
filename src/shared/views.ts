@@ -26,6 +26,7 @@ export interface PlayerView {
   name: string;
   seat: number;
   connected: boolean;
+  isBot: boolean;
   total: number;
   grid: CellView[];
   initialRevealed: number;
@@ -113,6 +114,7 @@ export function buildView(state: GameState, selfId: string | null): GameView {
       name: player.name,
       seat: player.seat,
       connected: player.connected,
+      isBot: !!player.isBot,
       total: state.totals[player.id] || 0,
       grid: grid,
       initialRevealed: initialRevealedCount(player),

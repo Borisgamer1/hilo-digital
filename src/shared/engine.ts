@@ -12,6 +12,20 @@ export const MAX_NAME_LENGTH = 14;
 export const GRID_SIZE = 9;
 export const HILO_END_SCORE = 99;
 
+/** Bot names in seat order; borrowed from friendly kart-style COMs. */
+export const BOT_NAMES: string[] = [
+  'Bot Mia',
+  'Bot Finn',
+  'Bot Leni',
+  'Bot Noah',
+  'Bot Emma',
+  'Bot Ben',
+  'Bot Ella',
+  'Bot Luis',
+  'Bot Clara',
+  'Bot Max',
+];
+
 export interface PlayerState {
   id: string;
   name: string;
@@ -22,6 +36,8 @@ export interface PlayerState {
   grid: (Card | null)[];
   /** true = face up. Only meaningful while grid[i] is not null. */
   revealed: boolean[];
+  /** True for computer players: no phone, controlled by the TV host. */
+  isBot?: boolean;
 }
 
 export interface PendingAction {
@@ -391,10 +407,52 @@ export function joinLobby(state: GameState, rawName: string, opts?: JoinOptions)
   return { ok: true, player: player };
 }
 
+/**
+ * Adds a computer player to the lobby. Bots are always "connected", count as
+ * normal players for seats and turn order, and can be removed again by the host.
+ */
+export function addBot(state: GameState): JoinResult {
+  if (state.phase !== 'lobby') {
+    return fail('in_progress', 'Bots können nur in der Lobby dazukommen.');
+  }
+  if (state.players.length >= MAX_PLAYERS) {
+    return fail('room_full', 'Der Tisch ist voll (6 Spieler).');
+  }
+  const used: { [name: string]: boolean } = {};
+  let i = 0;
+  for (i = 0; i < state.players.length; i++) used[state.players[i].name.toLowerCase()] = true;
+  let name = '';
+  for (i = 0; i < BOT_NAMES.length; i++) {
+    if (!used[BOT_NAMES[i].toLowerCase()]) {
+      name = BOT_NAMES[i];
+      break;
+    }
+  }
+  if (!name) {
+    let n = 1;
+    while (used[('bot ' + String(n)).toLowerCase()]) n++;
+    name = ('Bot ' + String(n)).slice(0, MAX_NAME_LENGTH);
+  }
+  const player: PlayerState = {
+    id: nextPlayerId(state),
+    name: name,
+    seat: state.players.length,
+    resumeToken: '',
+    connected: true,
+    grid: [],
+    revealed: [],
+    isBot: true,
+  };
+  state.players.push(player);
+  state.totals[player.id] = 0;
+  emit(state, { type: 'join', playerId: player.id, name: player.name });
+  return { ok: true, player: player };
+}
+
 /** Returns the matching player for a reconnect attempt, or null. */
 export function findResumablePlayer(state: GameState, playerId: string, resumeToken: string): PlayerState | null {
   const player = findPlayer(state, playerId);
-  if (!player || !resumeToken) return null;
+  if (!player || player.isBot || !resumeToken) return null;
   if (player.resumeToken !== resumeToken) return null;
   return player;
 }
@@ -402,6 +460,7 @@ export function findResumablePlayer(state: GameState, playerId: string, resumeTo
 export function setPlayerConnected(state: GameState, playerId: string, connected: boolean): PlayerState | null {
   const player = findPlayer(state, playerId);
   if (!player) return null;
+  if (player.isBot) return player;
   if (player.connected === connected) return player;
   player.connected = connected;
   if (connected) {
